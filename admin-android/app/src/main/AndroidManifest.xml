@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 指纹锁（API 28+ 用 USE_BIOMETRIC，旧系统用 USE_FINGERPRINT） -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+    <uses-permission
+        android:name="android.permission.USE_FINGERPRINT"
+        android:maxSdkVersion="28" />
+    <!-- 新留言通知（API 33+ 运行时申请，设置里开启时主动请求） -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- allowBackup=false：prefs 里有加密后的登录凭据，Keystore 密钥不随备份走，
+         备份过去也解不开；管理后台无需要备份的用户数据，直接关备份最稳妥 -->
+    <application android:label="kotiya 管理" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher_round"
+        android:allowBackup="false"
+        android:appCategory="game" android:theme="@android:style/Theme.Material.NoActionBar" android:usesCleartextTraffic="false">
+        <activity android:name=".MainActivity" android:exported="true"
+            android:launchMode="singleTop"
+            android:resizeableActivity="true"
+            android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|keyboardHidden|keyboard|uiMode|density|fontScale|locale|layoutDirection|navigation|colorMode"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- 长按图标快捷方式：留言 / 网盘 / 预览 -->
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
+        </activity>
+        <!-- CSV 导出附件分享：只共享 cache/exports/ 下的 .csv 文件，
+             exported=false + 临时读授权，接收应用只能读被分享的那一个文件 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+        <!-- 桌面小组件：站点状态 / 留言数 -->
+        <receiver
+            android:name=".SiteStatusWidgetProvider"
+            android:exported="false"
+            android:label="站点状态">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_site_status_info" />
+        </receiver>
+    </application>
+</manifest>

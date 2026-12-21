@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="widget_description">站点状态：页面版本与留言总数</string>
+    <string name="shortcut_messages_short">留言</string>
+    <string name="shortcut_messages_long">打开留言板</string>
+    <string name="shortcut_drive_short">网盘</string>
+    <string name="shortcut_drive_long">打开网盘</string>
+    <string name="shortcut_preview_short">预览网页</string>
+    <string name="shortcut_preview_long">在线预览 kotiya.kz.ci</string>
+</resources>
