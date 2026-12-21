@@ -1,0 +1,824 @@
+import Foundation
+import Security
+import UserNotifications
+import WebKit
+
+struct DriveFile: Identifiable, Decodable {
+    let name: String
+    /// Storage list returns id == nil for folders (e.g. avatars/).
+    let fileId: String?
+    var id: String { name }
+    enum CodingKeys: String, CodingKey { case name; case fileId = "id" }
+}
+
+struct GuestMessage: Identifiable, Decodable {
+    let id: Int
+    let name: String
+    let text: String
+    let created_at: String
+    var dateText: String {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let d = f.date(from: created_at) ?? ISO8601DateFormatter().date(from: created_at)
+        guard let d else { return created_at }
+        let out = DateFormatter()
+        out.dateFormat = "yyyy-MM-dd HH:mm"
+        return out.string(from: d)
+    }
+}
+
+struct AdminUser: Identifiable, Decodable {
+    let account: String?; let display_name: String?; let kind: String?
+    let is_admin: Bool?; let created_at: String?; let last_sign_in_at: String?
+    let perm_drive: Bool?; let perm_drive_upload: Bool?; let perm_study: Bool?
+    var id: String { account ?? display_name ?? "unknown-\(created_at ?? "no-date")" }
+    var name: String { display_name ?? account ?? "未命名" }
+}
+
+/// 前台也展示新留言横幅（默认前台不展示，等于没通知）。
+final class NotifyDelegate: NSObject, UNUserNotificationCenterDelegate {
+    static let shared = NotifyDelegate()
+    func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                willPresent notification: UNNotification) async
+        -> UNNotificationPresentationOptions { [.banner, .sound, .badge] }
+}
+
+@MainActor
+final class AdminStore: ObservableObject {
+    // Public Supabase config (publishable key, guarded by RLS).
+    private let base = "https://zfiadjblxybzfgqmdsby.supabase.co"
+    private let anonKey = "sb_publishable_N9uKbceVZGmv79sWJAgISA_mEmyIrzm"
+
+    /// v2.2.1：token 真从 Keychain 读（v2.2.0 只写不读，重开 App 会掉登录）；
+    /// 旧版 UserDefaults 里的 token 首次启动自动迁入 Keychain 并清除明文。
+    @Published var token: String? = AdminStore.loadToken()
+    private static func loadToken() -> String? {
+        if let t = Keychain.get("adminToken") { return t }
+        if let old = UserDefaults.standard.string(forKey: "adminToken") {
+            // 迁移写入成功才删明文，失败保留旧值下次重试
+            if Keychain.set(old, key: "adminToken") {
+                UserDefaults.standard.removeObject(forKey: "adminToken")
+            }
+            return old
+        }
+        return nil
+    }
+    @Published var email: String = UserDefaults.standard.string(forKey: "adminEmail") ?? ""
+    @Published var messages: [GuestMessage] = []
+    @Published var messageTotal: Int = 0
+    private var messageLoadSeq = 0  // 竞态序号：旧请求晚返回不覆盖新数据
+    @Published var announcement: String = ""
+    @Published var gateEnabled: Bool = true
+    private var gateLoadedValue: Bool?
+    @Published var driveFiles: [DriveFile] = []
+    @Published var ankiFiles: [DriveFile] = []
+    @Published var pageVersion: String = "—"
+    @Published var avatarFiles: [DriveFile] = []
+    @Published var allUsers: [AdminUser] = []
+    @Published var usersError: String?
+    private var usersLoadSeq = 0
+    private var announcementLoadSeq = 0
+    private var driveLoadSeq = 0
+    @Published var busy = false
+    @Published var errorText: String?  // 仅登录/会话级错误
+    // 模块级错误（不串页，成功即清）
+    @Published var messagesError: String?
+    @Published var announcementError: String?
+    @Published var driveError: String?
+    @Published var settingsError: String?
+    // 加载状态：区分加载中/失败/真空
+    @Published var messagesLoading = false
+    @Published var messagesLoaded = false
+    @Published var announcementLoading = false
+    @Published var announcementLoaded = false
+    @Published var driveLoading = false
+    @Published var driveLoaded = false
+    @Published var usersLoading = false
+    @Published var usersLoaded = false
+    @Published var gateLoaded = false
+
+    @Published var sessionValidated: Bool = false  // 冷启动旧 token 必须复验管理员后才进后台
+    @Published var validatingSession = false
+    @Published var sessionValidationError: String?
+    private var sessionSeq = 0  // 会话代次：退出/换号后旧刷新/旧请求结果作废
+    var isLoggedIn: Bool { token != nil && sessionValidated }
+    init() {
+        UNUserNotificationCenter.current().delegate = NotifyDelegate.shared
+        if token == nil { sessionValidated = false }
+    }
+
+    private func request(_ path: String, method: String = "GET",
+                         body: [String: Any]? = nil,
+                         auth: Bool = false, prefer: String? = nil, retried: Bool = false,
+                         allowRefresh: Bool = true) async throws -> Data {
+        var req = URLRequest(url: URL(string: base + path)!)
+        req.timeoutInterval = 18
+        req.httpMethod = method
+        req.setValue(anonKey, forHTTPHeaderField: "apikey")
+        req.setValue("Bearer " + (auth ? (token ?? anonKey) : anonKey),
+                     forHTTPHeaderField: "Authorization")
+        if let prefer { req.setValue(prefer, forHTTPHeaderField: "Prefer") }
+        if let body {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        let sentToken = token
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            if auth, allowRefresh, (resp as? HTTPURLResponse)?.statusCode == 401, token == sentToken {
+                if !retried, await refreshSession() {
+                    return try await request(path, method: method, body: body, auth: auth, prefer: prefer, retried: true)
+                }
+                // 刷新临时失败（断网/500）不销毁会话；只有刷新被服务端明确拒绝才清
+                if lastRefreshRejected {
+                    token = nil; sessionValidated = false; sessionSeq += 1
+                    Keychain.delete("adminToken")
+                    Keychain.delete("adminRefresh")
+                    UserDefaults.standard.removeObject(forKey: "adminToken")
+                    errorText = "登录已过期，请重新登录。"
+                } else {
+                    errorText = "网络不稳，登录状态保留，下拉重试。"
+                }
+            }
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            // 错误归类中文，不把服务端响应正文抛给界面
+            let msg: String
+            switch code {
+            case 401: msg = "登录已过期，请重新登录。"
+            case 403: msg = "没有权限做这个操作。"
+            case 404: msg = "要找的内容不存在。"
+            case 429: msg = "操作太频繁，稍等再试。"
+            case 500...599: msg = "服务器出错（\(code)），稍后重试。"
+            default: msg = "请求失败（\(code)），稍后重试。"
+            }
+            throw NSError(domain: "KotiyaAdmin", code: code,
+                          userInfo: [NSLocalizedDescriptionKey: msg])
+        }
+        return data
+    }
+
+    static func emailForName(_ name: String) -> String {
+        let n = name.trimmingCharacters(in: .whitespaces).lowercased()
+        if n.contains("@") { return n }
+        if n.allSatisfy({ $0.isLetter || $0.isNumber }) && n.allSatisfy({ $0.isASCII }) { return n + "@kotiya.local" }
+        let hex = Array(n.utf8).map { String(format: "%02x", $0) }.joined()
+        return "u" + hex + "@kotiya.local"
+    }
+    func login(email rawEmail: String, password: String) async {
+        let email = Self.emailForName(rawEmail)
+        busy = true; errorText = nil
+        defer { busy = false }
+        // 换号隔离：先作废旧会话，校验期间绝不用旧 refresh token
+        sessionSeq += 1
+        refreshTask?.cancel(); refreshTask = nil
+        token = nil; sessionValidated = false
+        Keychain.delete("adminToken"); Keychain.delete("adminRefresh")
+        do {
+            let data = try await request("/auth/v1/token?grant_type=password",
+                                         method: "POST",
+                                         body: ["email": email, "password": password])
+            struct Resp: Decodable { let access_token: String; let refresh_token: String? }
+            let r = try JSONDecoder().decode(Resp.self, from: data)
+            token = r.access_token
+            sessionValidated = false  // 校验管理员前不进后台界面
+            do {
+                _ = try await request("/rest/v1/rpc/admin_list_users", method: "POST", body: [:], auth: true, allowRefresh: false)
+            } catch {
+                token = nil; sessionValidated = false
+                errorText = "这个账号不是管理员，不能进管理后台。"
+                return
+            }
+            sessionValidated = true
+            self.email = email
+            if !Keychain.set(r.access_token, key: "adminToken") {
+                settingsError = "登录状态没存进钥匙串，重开 App 可能要重新登录。"
+            }
+            if let rt = r.refresh_token { _ = Keychain.set(rt, key: "adminRefresh") }
+            UserDefaults.standard.removeObject(forKey: "adminToken")
+            UserDefaults.standard.removeObject(forKey: "adminRefresh")
+            UserDefaults.standard.set(email, forKey: "adminEmail")
+            await refreshAll()
+        } catch let e as URLError {
+            errorText = e.code == .notConnectedToInternet
+                ? "登录失败：没网，检查网络后重试。"
+                : "登录失败：网络错误（\(e.code.rawValue)），稍后重试。"
+        } catch {
+            let code = (error as NSError).code
+            errorText = (400...499).contains(code)
+                ? "登录失败：账号或密码不对。"
+                : "登录失败：服务器错误（\(code)），稍后重试。"
+        }
+    }
+
+    /// 冷启动复验：刷新后确认仍是管理员才进后台。
+    /// 网络失败保留会话可重试；服务端明确拒绝才清会话。
+    func validateStoredSession() async {
+        guard token != nil, !sessionValidated, !validatingSession else { return }
+        validatingSession = true; sessionValidationError = nil
+        defer { validatingSession = false }
+        let seq = sessionSeq
+        _ = await refreshSession()
+        guard seq == sessionSeq, token != nil else { return }
+        do {
+            let data = try await request("/rest/v1/rpc/admin_list_users", method: "POST",
+                                         body: [:], auth: true, allowRefresh: false)
+            guard seq == sessionSeq else { return }
+            if let users = try? JSONDecoder().decode([AdminUser].self, from: data) {
+                allUsers = users; usersLoaded = true; usersError = nil
+            }
+            sessionValidated = true
+            await refreshAll()
+        } catch let e as URLError {
+            sessionValidationError = e.code == .timedOut
+                ? "验证超时，登录状态保留，点重试。" : "没网，登录状态保留，点重试。"
+        } catch {
+            let code = (error as NSError).code
+            if code == 401 || code == 403 {
+                logout()
+                errorText = "登录已失效或账号已被降权，请重新登录。"
+            } else {
+                sessionValidationError = "验证失败，登录状态保留，点重试。"
+            }
+        }
+    }
+
+    func logout() {
+        sessionSeq += 1
+        // 作废全部在途加载，旧请求晚返回不把数据填回已退出状态
+        messageLoadSeq += 1; driveLoadSeq += 1
+        announcementLoadSeq += 1; usersLoadSeq += 1
+        refreshTask?.cancel(); refreshTask = nil
+        token = nil; sessionValidated = false
+        validatingSession = false; sessionValidationError = nil
+        messages = []; messageTotal = 0; allUsers = []; announcement = ""
+        driveFiles = []; ankiFiles = []; avatarFiles = []
+        errorText = nil; usersError = nil
+        messagesError = nil; announcementError = nil; driveError = nil; settingsError = nil
+        messagesLoaded = false; announcementLoaded = false
+        driveLoaded = false; usersLoaded = false; gateLoaded = false
+        gateLoadedValue = nil
+        Keychain.delete("adminToken")
+        Keychain.delete("adminRefresh")
+        // 普通账号自动登录与待跳转状态一并清，预览数据不残留
+        Keychain.delete("siteAccountPass")
+        UserDefaults.standard.removeObject(forKey: "siteAccountName")
+        UserDefaults.standard.removeObject(forKey: "pendingShortcut")
+        UserDefaults.standard.removeObject(forKey: "pendingPreview")
+        UserDefaults.standard.removeObject(forKey: "adminToken")
+        UserDefaults.standard.removeObject(forKey: "adminRefresh")
+        WKWebsiteDataStore.default().removeData(
+            ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
+            modifiedSince: .distantPast) {}
+    }
+
+    private var refreshTask: Task<Bool, Never>?
+    private var refreshGeneration = 0
+    private var lastRefreshRejected = false
+    /// 用 refresh token 续期（单飞：并发调用共用同一次刷新，避免轮换后旧 token 互踢）。
+    func refreshSession() async -> Bool {
+        if let t = refreshTask { return await t.value }
+        refreshGeneration += 1
+        let gen = refreshGeneration
+        let t = Task { await self.performRefresh() }
+        refreshTask = t
+        let ok = await t.value
+        if refreshGeneration == gen { refreshTask = nil }  // 只有创建者能清引用
+        return ok
+    }
+    private func performRefresh() async -> Bool {
+        // v2.2.1：refresh token 从 Keychain 读，旧 UserDefaults 明文自动迁移清除
+        var storedRefresh = Keychain.get("adminRefresh")
+        if storedRefresh == nil, let old = UserDefaults.standard.string(forKey: "adminRefresh") {
+            if Keychain.set(old, key: "adminRefresh") {
+                UserDefaults.standard.removeObject(forKey: "adminRefresh")
+            }
+            storedRefresh = old
+        }
+        guard let rt = storedRefresh else { lastRefreshRejected = true; return false }
+        let seq = sessionSeq
+        var req = URLRequest(url: URL(string: base + "/auth/v1/token?grant_type=refresh_token")!)
+        req.timeoutInterval = 15
+        req.httpMethod = "POST"
+        req.setValue(anonKey, forHTTPHeaderField: "apikey")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["refresh_token": rt])
+        guard let (data, resp) = try? await URLSession.shared.data(for: req) else {
+            lastRefreshRejected = false; return false  // 断网：保留会话
+        }
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard code == 200 else {
+            lastRefreshRejected = (400...499).contains(code)  // 4xx=refresh token 真失效
+            return false
+        }
+        struct Resp: Decodable { let access_token: String; let refresh_token: String? }
+        guard let r = try? JSONDecoder().decode(Resp.self, from: data) else {
+            lastRefreshRejected = false; return false
+        }
+        guard seq == sessionSeq else { return false }  // 已退出/换号，旧刷新不复活
+        lastRefreshRejected = false
+        token = r.access_token
+        _ = Keychain.set(r.access_token, key: "adminToken")
+        if let nrt = r.refresh_token { _ = Keychain.set(nrt, key: "adminRefresh") }
+        return true
+    }
+
+    @Published var notifyStatus: String = "未开启"
+    func refreshNotifyStatus() async {
+        let s = await UNUserNotificationCenter.current().notificationSettings()
+        switch s.authorizationStatus {
+        case .authorized, .provisional, .ephemeral: notifyStatus = "已开启"
+        case .denied: notifyStatus = "已拒绝（去系统设置开）"
+        default: notifyStatus = "未开启"
+        }
+    }
+    func requestNotify() {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
+            Task { @MainActor in
+                // 刚授权先把基准同步到当前最新，不补报旧留言
+                if granted, let latest = self.messages.map(\.id).max(), latest > 0 {
+                    UserDefaults.standard.set(latest, forKey: "lastMsgId")
+                }
+                await self.refreshNotifyStatus()
+            }
+        }
+    }
+    func notifyNewMessages() {
+        // 按最新留言 id 判断（删旧来新条数不变也不漏报；超上限也不失效）
+        let latestId = messages.map(\.id).max() ?? 0
+        let lastId = UserDefaults.standard.integer(forKey: "lastMsgId")
+        if lastId > 0, latestId > lastId, notifyStatus == "已开启" {
+            let c = UNMutableNotificationContent()
+            c.title = "kotiya 有新留言"
+            c.body = messages.first.map { "\($0.name)：\($0.text)" } ?? ""
+            c.sound = .default
+            UNUserNotificationCenter.current().add(
+                UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil))
+        }
+        // 无论是否授权都推进基准，之后授权不补报旧留言
+        if latestId > 0 {
+            UserDefaults.standard.set(latestId, forKey: "lastMsgId")
+        }
+    }
+    private var refreshAllInFlight = false
+    func refreshAll() async {
+        if refreshAllInFlight { return }  // 登录后界面 .task 与登录内调用去重
+        refreshAllInFlight = true
+        defer { refreshAllInFlight = false }
+        await refreshNotifyStatus()
+        _ = await refreshSession()
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { await self.loadMessages() }
+            group.addTask { await self.loadAnnouncement() }
+            group.addTask { await self.loadDrive() }
+            group.addTask { await self.loadGate() }
+            group.addTask { await self.loadAllUsers() }
+        }
+    }
+
+    func loadDrive() async {
+        driveLoadSeq += 1
+        let seq = driveLoadSeq
+        let sSeq = sessionSeq
+        driveLoading = true
+        defer { if seq == driveLoadSeq { driveLoading = false } }
+        do {
+            let all = try await listStorageRecursive(bucket: "drive", prefix: "")
+            guard seq == driveLoadSeq, sSeq == sessionSeq else { return }
+            driveFiles = all.filter {
+                !$0.name.hasPrefix("trash/") && !$0.name.hasPrefix("avatars/")
+                    && !$0.name.hasPrefix("anki/") && !$0.name.contains("/anki/")
+                    && ($0.name as NSString).lastPathComponent != ".emptyFolderPlaceholder"
+            }
+            ankiFiles = all.filter { $0.name.hasPrefix("anki/") || $0.name.contains("/anki/") }
+            driveLoaded = true; driveError = nil
+        } catch {
+            guard seq == driveLoadSeq, sSeq == sessionSeq else { return }
+            driveError = "网盘列表加载失败，下拉重试。"
+        }
+        do {
+            let avatars = try await listStorageRecursive(bucket: "assets", prefix: "avatars/")
+            if seq == driveLoadSeq, sSeq == sessionSeq { avatarFiles = avatars }
+        } catch {
+            if seq == driveLoadSeq, sSeq == sessionSeq, driveError == nil {
+                driveError = "头像列表加载失败，下拉重试。"
+            }
+        }
+        await loadPageVersion()
+    }
+
+    /// 列一层；HTTP 非 2xx 抛错（不解码成空数组）。
+    private func listStorage(bucket: String, prefix: String) async throws -> [DriveFile] {
+        guard let url = URL(string: base + "/storage/v1/object/list/" + bucket) else {
+            throw NSError(domain: "KotiyaAdmin", code: -1,
+                          userInfo: [NSLocalizedDescriptionKey: "列表地址无效"])
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 18
+        req.httpMethod = "POST"
+        req.setValue(anonKey, forHTTPHeaderField: "apikey")
+        req.setValue("Bearer " + (token ?? anonKey), forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject:
+            ["prefix": prefix, "limit": 1000,
+             "sortBy": ["column": "name", "order": "asc"]])
+        var (data, resp) = try await URLSession.shared.data(for: req)
+        if (resp as? HTTPURLResponse)?.statusCode == 401, await refreshSession() {
+            req.setValue("Bearer " + (token ?? anonKey), forHTTPHeaderField: "Authorization")
+            (data, resp) = try await URLSession.shared.data(for: req)
+        }
+        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            throw NSError(domain: "KotiyaAdmin", code: code,
+                          userInfo: [NSLocalizedDescriptionKey: "HTTP \(code)"])
+        }
+        return try JSONDecoder().decode([DriveFile].self, from: data)
+    }
+
+    /// 递归列全部文件，返回完整路径（prefix + name）；深度封顶防环。
+    private func listStorageRecursive(bucket: String, prefix: String, depth: Int = 0) async throws -> [DriveFile] {
+        let entries = try await listStorage(bucket: bucket, prefix: prefix)
+        var out: [DriveFile] = []
+        for e in entries {
+            if e.fileId != nil {
+                out.append(DriveFile(name: prefix + e.name, fileId: e.fileId))
+            } else if depth < 4 {
+                out += try await listStorageRecursive(bucket: bucket, prefix: prefix + e.name + "/", depth: depth + 1)
+            }
+        }
+        return out
+    }
+
+    private func loadPageVersion() async {
+        guard let url = URL(string: "https://kotiya.kz.ci/?v=\(Int(Date().timeIntervalSince1970))") else { return }
+        var req = URLRequest(url: url); req.timeoutInterval = 15
+        guard let (data, _) = try? await URLSession.shared.data(for: req),
+              let html = String(data: data, encoding: .utf8),
+              let r = html.range(of: "kotiya-page\" content=\"") else { return }
+        pageVersion = String(html[r.upperBound...].prefix(while: { $0 != "\"" }))
+    }
+
+    func loadGate() async {
+        let sSeq = sessionSeq
+        do {
+            let data = try await request("/rest/v1/site_config?select=value&key=eq.gate_enabled", auth: true)
+            guard sSeq == sessionSeq else { return }
+            struct Row: Decodable { let value: String }
+            gateEnabled = try JSONDecoder().decode([Row].self, from: data).first?.value != "0"
+            gateLoadedValue = gateEnabled
+            gateLoaded = true; settingsError = nil
+        } catch {
+            if sSeq == sessionSeq { settingsError = "开屏开关状态加载失败，先重试再拨。" }
+        }
+    }
+    private var gateSaving = false
+    private var gateRollbackValue: Bool?
+    /// 串行保存：保存中再拨只记最终值，循环补存，不并发乱序；失败回滚。
+    func saveGate(_ value: Bool? = nil) async {
+        let target = value ?? gateEnabled
+        if gateRollbackValue == target { gateRollbackValue = nil; return }
+        if gateLoadedValue == target { return }
+        if gateSaving { return }  // 循环会读最新 gateEnabled 补存
+        gateSaving = true
+        defer { gateSaving = false }
+        while gateLoadedValue != gateEnabled {
+            let sent = gateEnabled
+            do {
+                _ = try await request("/rest/v1/site_config", method: "POST",
+                                      body: ["key": "gate_enabled", "value": sent ? "1" : "0"],
+                                      auth: true, prefer: "resolution=merge-duplicates")
+                gateLoadedValue = sent; gateLoaded = true; settingsError = nil
+            } catch {
+                settingsError = "开屏开关保存失败，已拨回原值。"
+                let rollback = gateLoadedValue ?? !sent
+                gateRollbackValue = rollback
+                gateEnabled = rollback
+                return
+            }
+        }
+    }
+
+    @discardableResult
+    func deleteDriveFile(_ f: DriveFile) async -> Bool {
+        do {
+            var req = URLRequest(url: URL(string: base + "/storage/v1/object/drive")!)
+            req.timeoutInterval = 18
+            req.httpMethod = "DELETE"
+            req.setValue(anonKey, forHTTPHeaderField: "apikey")
+            req.setValue("Bearer " + (token ?? anonKey), forHTTPHeaderField: "Authorization")
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: ["prefixes": [f.name]])
+            var (_, resp) = try await URLSession.shared.data(for: req)
+            if (resp as? HTTPURLResponse)?.statusCode == 401, await refreshSession() {
+                req.setValue("Bearer " + (token ?? anonKey), forHTTPHeaderField: "Authorization")
+                (_, resp) = try await URLSession.shared.data(for: req)
+            }
+            guard let http = resp as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode) else {
+                driveError = "文件删除失败，登录可能过期。"
+                return false
+            }
+            driveLoadSeq += 1  // 作废在途列表，防已删文件复活
+            driveFiles.removeAll { $0.name == f.name }
+            ankiFiles.removeAll { $0.name == f.name }
+            return true
+        } catch {
+            driveError = "文件删除失败。"
+            return false
+        }
+    }
+
+    func loadMessages() async {
+        messageLoadSeq += 1
+        let seq = messageLoadSeq
+        let sSeq = sessionSeq
+        messagesLoading = true
+        defer { if seq == messageLoadSeq { messagesLoading = false } }
+        do {
+            let data = try await request(
+                "/rest/v1/guestbook?select=id,name,text,created_at&order=created_at.desc&limit=1000")
+            let loaded = try JSONDecoder().decode([GuestMessage].self, from: data)
+            guard seq == messageLoadSeq, sSeq == sessionSeq else { return }
+            messages = loaded
+            let total = await fetchMessageTotal()
+            guard seq == messageLoadSeq, sSeq == sessionSeq else { return }
+            messageTotal = total ?? messages.count
+            messagesLoaded = true; messagesError = nil
+            await refreshNotifyStatus()
+            notifyNewMessages()
+        } catch {
+            if seq == messageLoadSeq, sSeq == sessionSeq {
+                messagesError = "留言加载失败，下拉重试。"
+            }
+        }
+    }
+
+    /// 真实留言总数（Content-Range），拿不到返回 nil 用已加载条数兜底。
+    private func fetchMessageTotal() async -> Int? {
+        guard let url = URL(string: base + "/rest/v1/guestbook?select=id") else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 15
+        req.setValue(anonKey, forHTTPHeaderField: "apikey")
+        req.setValue("Bearer " + anonKey, forHTTPHeaderField: "Authorization")
+        req.setValue("count=exact", forHTTPHeaderField: "Prefer")
+        req.setValue("0-0", forHTTPHeaderField: "Range")
+        guard let (_, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              let range = http.value(forHTTPHeaderField: "Content-Range"),
+              let total = range.split(separator: "/").last, let n = Int(total) else { return nil }
+        return n
+    }
+
+    func deleteMessage(_ m: GuestMessage, reload: Bool = true) async {
+        do {
+            _ = try await request("/rest/v1/guestbook?id=eq.\(m.id)",
+                                  method: "DELETE", auth: true)
+            messageLoadSeq += 1  // 作废在途加载，防已删留言复活
+            messages.removeAll { $0.id == m.id }
+            if reload { await loadMessages() }  // 总数以服务端为准，不手动扣（防少算）
+        } catch {
+            messagesError = "删除失败，登录可能过期，请重新登录。"
+        }
+    }
+
+    func loadAnnouncement() async {
+        announcementLoadSeq += 1
+        let seq = announcementLoadSeq
+        let sSeq = sessionSeq
+        announcementLoading = true
+        defer { if seq == announcementLoadSeq { announcementLoading = false } }
+        do {
+            let data = try await request(
+                "/rest/v1/site_config?select=value&key=eq.announcement")
+            struct Row: Decodable { let value: String }
+            let rows = try JSONDecoder().decode([Row].self, from: data)
+            guard seq == announcementLoadSeq, sSeq == sessionSeq else { return }
+            announcement = rows.first?.value ?? ""
+            announcementLoaded = true; announcementError = nil
+        } catch {
+            if seq == announcementLoadSeq, sSeq == sessionSeq {
+                announcementError = "公告加载失败，先下拉刷新，加载成功前不能发布。"
+            }
+        }
+    }
+
+    func publishAnnouncement() async -> Bool {
+        guard announcementLoaded else {
+            announcementError = "公告还没加载成功，不能发布，先下拉刷新。"
+            return false
+        }
+        announcementLoadSeq += 1  // 作废在途加载，防旧公告覆盖刚发布内容
+        busy = true; defer { busy = false }
+        do {
+            _ = try await request("/rest/v1/site_config", method: "POST",
+                                  body: ["key": "announcement",
+                                         "value": announcement.trimmingCharacters(in: .whitespaces)],
+                                  auth: true, prefer: "resolution=merge-duplicates")
+            announcementError = nil
+            return true
+        } catch {
+            announcementError = "公告发布失败，登录可能过期，请重新登录。"
+            return false
+        }
+    }
+}
+
+
+extension AdminStore {
+    func loadAllUsers() async {
+        usersLoadSeq += 1
+        let seq = usersLoadSeq
+        let sSeq = sessionSeq
+        usersLoading = true
+        defer { if seq == usersLoadSeq { usersLoading = false } }
+        do {
+            let data = try await request("/rest/v1/rpc/admin_list_users", method: "POST", body: [:], auth: true)
+            let loaded = try JSONDecoder().decode([AdminUser].self, from: data)
+            guard seq == usersLoadSeq, sSeq == sessionSeq else { return }
+            allUsers = loaded
+            usersError = nil; usersLoaded = true
+        } catch {
+            if seq == usersLoadSeq, sSeq == sessionSeq {
+                usersError = "全部用户加载失败，下拉重试。"
+            }
+        }
+    }
+    func setPermission(account: String, perm: String, enabled: Bool) async -> Bool {
+        do {
+            _ = try await request("/rest/v1/rpc/admin_set_user_permission", method: "POST",
+                body: ["target_account": account, "perm": perm, "enabled": enabled], auth: true)
+            await loadAllUsers(); return true  // 重拉失败时详情页本地状态仍是刚保存值
+        } catch { return false }
+    }
+    func requireReverify(name: String) async -> Bool {
+        do {
+            let data = try await request("/rest/v1/site_config?select=value&key=eq.study_reverify")
+            struct Row: Decodable { let value: String }
+            var map: [String: Double] = [:]
+            if let rows = try? JSONDecoder().decode([Row].self, from: data), let first = rows.first,
+               let obj = try? JSONSerialization.jsonObject(with: Data(first.value.utf8)) as? [String: Double] { map = obj }
+            map[name.lowercased()] = Date().timeIntervalSince1970 * 1000
+            let json = String(data: try JSONSerialization.data(withJSONObject: map), encoding: .utf8) ?? "{}"
+            _ = try await request("/rest/v1/site_config", method: "POST",
+                body: ["key": "study_reverify", "value": json], auth: true,
+                prefer: "resolution=merge-duplicates")
+            return true
+        } catch { return false }
+    }
+}
+
+
+struct AuditEntry: Identifiable, Decodable {
+    let id: Int; let created_at: String; let actor: String; let action: String; let target: String; let detail: String
+}
+extension AdminStore {
+    /// 失败返回 nil（与真空日志区分），界面明说加载失败。
+    func loadAudit() async -> [AuditEntry]? {
+        do {
+            let data = try await request("/rest/v1/admin_audit_log?select=*&order=created_at.desc&limit=100", auth: true)
+            return try JSONDecoder().decode([AuditEntry].self, from: data)
+        } catch { settingsError = "操作日志加载失败，下拉重试。"; return nil }
+    }
+    func scheduleAnnouncement(text: String, at date: Date) async -> Bool {
+        let iso = ISO8601DateFormatter().string(from: date)
+        return (try? await request("/rest/v1/scheduled_announcements", method: "POST",
+            body: ["text": text, "publish_at": iso], auth: true)) != nil
+    }
+    /// 返回没删掉的 id（界面保留选中并报错，不假装全删）。
+    func deleteMessages(ids: [Int]) async -> [Int] {
+        var failed: [Int] = []
+        for id in ids {
+            guard let m = messages.first(where: { $0.id == id }) else {
+                failed.append(id); continue  // 找不到也算失败，不假装全删
+            }
+            await deleteMessage(m, reload: false)
+            if messages.contains(where: { $0.id == id }) { failed.append(id) }
+        }
+        await loadMessages()
+        if !failed.isEmpty { messagesError = "批量删有 \(failed.count) 条没删掉，已保留选中。" }
+        return failed
+    }
+    private func csvField(_ v: String) -> String {
+        var s = v
+        // 防 Excel 公式注入（前导空格/Tab 也算）
+        let trimmed = s.drop(while: { $0 == " " || $0 == "\t" })
+        if let first = trimmed.first, "=+@-\t\r".contains(first) { s = "'" + s }
+        return "\"" + s.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+    }
+    func exportCSV() -> String {
+        var out = "type,name,text,created_at\n"
+        for m in messages {
+            out += [csvField("message"), csvField(m.name), csvField(m.text), csvField(m.created_at)].joined(separator: ",") + "\n"
+        }
+        for u in allUsers {
+            out += [csvField("user"), csvField(u.name), csvField(u.account ?? ""), csvField(u.created_at ?? "")].joined(separator: ",") + "\n"
+        }
+        return out
+    }
+    /// 真 .csv 文件分享（带 BOM，Excel 打开中文不乱码）。
+    func makeCSVFile() -> URL? {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kotiya导出.csv")
+        do {
+            try ("\u{FEFF}" + exportCSV()).write(to: url, atomically: true, encoding: .utf8)
+            return url
+        } catch { settingsError = "CSV 生成失败。"; return nil }
+    }
+}
+
+extension AdminStore {
+    func deleteUser(account: String) async -> Bool {
+        let ok = (try? await request("/rest/v1/rpc/admin_delete_user", method: "POST",
+            body: ["target_account": account], auth: true)) != nil
+        if ok {
+            usersLoadSeq += 1  // 作废在途列表
+            allUsers.removeAll { $0.account == account }  // 本地先移除，重拉失败也不留已删用户
+        }
+        return ok
+    }
+}
+
+extension AdminStore {
+    /// drive 私有化：签名 URL（兼容旧路径与 <user_id>/files/...）
+    func signedURL(path: String) async -> URL? {
+        // 逐段编码（中文/空格/#/? 文件名不再强解包闪退）
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        let encoded = path.split(separator: "/")
+            .map { String($0).addingPercentEncoding(withAllowedCharacters: allowed) ?? String($0) }
+            .joined(separator: "/")
+        guard let url = URL(string: base + "/storage/v1/object/sign/drive/" + encoded) else {
+            driveError = "预览打不开：文件路径无效。"
+            return nil
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 18
+        req.httpMethod = "POST"
+        req.setValue(anonKey, forHTTPHeaderField: "apikey")
+        req.setValue("Bearer " + (token ?? anonKey), forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["expiresIn": 3600])
+        var signedData = try? await URLSession.shared.data(for: req)
+        if (signedData?.1 as? HTTPURLResponse)?.statusCode == 401, await refreshSession() {
+            req.setValue("Bearer " + (token ?? anonKey), forHTTPHeaderField: "Authorization")
+            signedData = try? await URLSession.shared.data(for: req)
+        }
+        guard let (data, resp) = signedData else {
+            driveError = "预览打不开：没网或超时。"; return nil
+        }
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(code),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let signed = obj["signedURL"] as? String else {
+            driveError = code == 401 ? "预览打不开：登录已过期。"
+                : code == 403 ? "预览打不开：没有权限。"
+                : code == 404 ? "预览打不开：文件不存在，可能已被删。"
+                : "预览打不开（\(code)），稍后重试。"
+            return nil
+        }
+        driveError = nil
+        return URL(string: base + "/storage/v1" + signed)
+    }
+    func loadTrash() async -> [DriveFile]? {
+        do { return try await listStorageRecursive(bucket: "drive", prefix: "trash/") }
+        catch { settingsError = "回收站加载失败，下拉重试。"; return nil }
+    }
+    /// 清空后重列校验，返回剩余文件（nil = 校验本身失败）；不假成功。
+    func clearTrash() async -> [DriveFile]? {
+        guard let files = await loadTrash() else { return nil }
+        for f in files { await deleteDriveFile(f) }
+        guard let remaining = await loadTrash() else { return nil }
+        if !remaining.isEmpty { settingsError = "回收站还有 \(remaining.count) 个文件没删掉。" }
+        return remaining
+    }
+}
+
+
+enum Keychain {
+    /// 返回是否真写成功（迁移/保存凭据前必须验，不假成功）。
+    @discardableResult
+    static func set(_ value: String, key: String) -> Bool {
+        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                kSecAttrAccount as String: key]
+        let attrs: [String: Any] = [
+            kSecValueData as String: Data(value.utf8),
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
+        let updated = SecItemUpdate(q as CFDictionary, attrs as CFDictionary)
+        if updated == errSecSuccess { return true }
+        guard updated == errSecItemNotFound else { return false }
+        var add = q
+        for (k, v) in attrs { add[k] = v }
+        return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
+    }
+    static func get(_ key: String) -> String? {
+        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                kSecAttrAccount as String: key,
+                                kSecReturnData as String: true]
+        var out: AnyObject?
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess,
+              let data = out as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+    static func delete(_ key: String) {
+        SecItemDelete([kSecClass as String: kSecClassGenericPassword,
+                       kSecAttrAccount as String: key] as CFDictionary)
+    }
+}
