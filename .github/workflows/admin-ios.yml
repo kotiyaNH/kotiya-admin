@@ -1,0 +1,34 @@
+name: Build unsigned IPA
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Xcode 26
+        run: |
+          ls /Applications | grep Xcode || true
+          X=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort | tail -1)
+          if [ -n "$X" ]; then sudo xcode-select -s "$X"; fi
+          xcodebuild -version; xcrun --sdk iphoneos --show-sdk-version
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate icon and project
+        run: |
+          python3 admin-ios/scripts/make_icon.py admin-ios/KotiyaAdmin/Assets.xcassets/AppIcon.appiconset/AppIcon.png
+          cd admin-ios && xcodegen generate
+      - name: Build (unsigned)
+        run: |
+          xcodebuild -project admin-ios/KotiyaAdmin.xcodeproj -scheme KotiyaAdmin -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/KotiyaAdmin.app Payload/
+          zip -r kotiya-admin-unsigned.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kotiya-admin-unsigned-ipa
+          path: kotiya-admin-unsigned.ipa
