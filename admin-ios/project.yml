@@ -49,8 +49,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: ci.kz.kotiya.admin
         PRODUCT_NAME: KotiyaAdmin
-        MARKETING_VERSION: "2.3.2"
-        CURRENT_PROJECT_VERSION: "40"
+        MARKETING_VERSION: "2.3.3"
+        CURRENT_PROJECT_VERSION: "41"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -79,8 +79,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: ci.kz.kotiya.admin.widget
         PRODUCT_NAME: KotiyaWidget
-        MARKETING_VERSION: "2.3.2"
-        CURRENT_PROJECT_VERSION: "40"
+        MARKETING_VERSION: "2.3.3"
+        CURRENT_PROJECT_VERSION: "41"
         SWIFT_VERSION: "5.0"
         IPHONEOS_DEPLOYMENT_TARGET: "26.0"
 schemes:

@@ -223,6 +223,10 @@ struct MessagesView: View {
         NavigationStack {
             ScrollView {
                 LazyVStack(spacing: 16) {
+                    if store.messagesLoading, let cache = store.cacheText {
+                        Text(cache).font(.caption).foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                     if let err = store.messagesError {
                         Text(err).font(.caption).foregroundStyle(.red)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -304,6 +308,7 @@ struct MessagesView: View {
                 Button("取消", role: .cancel) {}
             }
             .searchable(text: $messageQuery, prompt: "搜索最近 1000 条留言")
+            .task { if !store.messagesLoaded { await store.loadMessages() } }
             .refreshable { await store.loadMessages() }
             .animation(.spring(response: 0.45, dampingFraction: 0.85), value: store.messages.count)
             .confirmationDialog("删掉这条留言？所有人那边都会消失。",
@@ -446,6 +451,7 @@ struct AnnouncementView: View {
             }
             .frame(maxWidth: 900).frame(maxWidth: .infinity)
             .navigationTitle("公告")
+            .task { if !store.announcementLoaded { await store.loadAnnouncement() } }
             .refreshable { await store.loadAnnouncement() }
             .alert("已发布", isPresented: $published) {
                 Button("好", role: .cancel) {}
@@ -490,7 +496,7 @@ struct SettingsView: View {
                     }
                     ForEach(store.allUsers) { u in
                         NavigationLink {
-                            UserFilesView(name: u.name)
+                            UserDetailView(user: u)
                         } label: {
                             Label(u.name, systemImage: "person.crop.circle")
                         }
@@ -511,7 +517,7 @@ struct SettingsView: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("安全与通知") {
-                    Toggle("面容锁", isOn: $faceIDLock)
+                    Toggle("面容锁（默认关，开了才每次验证）", isOn: $faceIDLock)
                     LabeledContent("新留言通知", value: store.notifyStatus)
                     Button(store.notifyStatus == "已开启" ? "通知已开启"
                            : store.notifyStatus.hasPrefix("已拒绝") ? "去系统设置开启通知"
@@ -551,7 +557,7 @@ struct SettingsView: View {
                     Button("退出登录", role: .destructive) { store.logout() }
                 }
                 Section {
-                    Text("kotiya 管理后台 v2.3.2 · 原生 SwiftUI · iPad 双栏")
+                    Text("kotiya 管理后台 v2.3.3 · 原生 SwiftUI · iPad 双栏")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -777,6 +783,7 @@ struct DriveView: View {
     @State private var query = ""
     @State private var mediaExpanded = false
     @State private var mediaLimit = 50
+    @State private var systemExpanded = false  // 系统文件默认收起，网盘页只看用户文件
 
     private struct Category {
         let title: String; let icon: String; let note: String
@@ -937,25 +944,53 @@ struct DriveView: View {
 
     var body: some View {
         let cats = allCategories
-        let totalCount = cats.reduce(0) { $0 + $1.files.count }
+        let userCat = cats[0]
+        let systemCats = Array(cats.dropFirst())
+        let systemCount = systemCats.reduce(0) { $0 + $1.files.count }
+        let systemSize = systemCats.reduce(Int64(0)) { $0 + $1.files.reduce(Int64(0)) { $0 + $1.size } }
         let totalSize = cats.reduce(Int64(0)) { $0 + $1.files.reduce(Int64(0)) { $0 + $1.size } }
         NavigationStack {
             Form {
                 Section("汇总") {
-                    LabeledContent("总文件", value: "\(totalCount) 个")
-                    LabeledContent("总占用", value: sizeText(totalSize))
-                    ForEach(cats, id: \.title) { cat in
-                        LabeledContent {
-                            Text("\(cat.files.count) 个 · \(sizeText(cat.files.reduce(Int64(0)) { $0 + $1.size }))")
-                        } label: { Label(cat.title, systemImage: cat.icon) }
-                    }
-                    if store.driveLoading && !store.driveLoaded {
+                    LabeledContent("网盘文件", value: "\(userCat.files.count) 个 · \(sizeText(userCat.files.reduce(Int64(0)) { $0 + $1.size }))")
+                    LabeledContent("总占用（含系统文件）", value: sizeText(totalSize))
+                    if store.driveLoading, let cache = store.cacheText {
+                        Text(cache).font(.caption).foregroundStyle(.secondary)
+                    } else if store.driveLoading && !store.driveLoaded {
                         Text("加载中…").foregroundStyle(.secondary)
                     } else if store.driveError != nil && !store.driveLoaded {
                         Text("加载失败，下拉重试").foregroundStyle(.secondary)
                     }
                 }
-                ForEach(cats, id: \.title) { cat in categorySection(cat) }
+                if query.isEmpty {
+                    // 默认只显示用户网盘文件，学习同步/媒体/头像收进系统文件
+                    categorySection(userCat)
+                    Section {
+                        Button {
+                            systemExpanded.toggle()
+                        } label: {
+                            HStack {
+                                Label("系统文件", systemImage: "gearshape.2")
+                                Spacer()
+                                Text("\(systemCount) 个 · \(sizeText(systemSize))")
+                                    .foregroundStyle(.secondary)
+                                Image(systemName: systemExpanded ? "chevron.down" : "chevron.right")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(minHeight: 44).contentShape(Rectangle())
+                        }
+                        .foregroundStyle(.primary)
+                        .accessibilityLabel(systemExpanded ? "收起系统文件" : "展开系统文件")
+                    } footer: {
+                        Text("学习同步包、学习媒体、头像等系统生成的文件，平时不用看，请勿手动删除。")
+                    }
+                    if systemExpanded {
+                        ForEach(systemCats, id: \.title) { cat in categorySection(cat) }
+                    }
+                } else {
+                    // 搜索时跨全部分类找（含系统文件）
+                    ForEach(cats, id: \.title) { cat in categorySection(cat) }
+                }
                 if let err = store.driveError {
                     Section { Text(err).foregroundStyle(.red) }
                 }
@@ -963,6 +998,7 @@ struct DriveView: View {
             .frame(maxWidth: 900).frame(maxWidth: .infinity)
             .navigationTitle("网盘")
             .searchable(text: $query, prompt: "搜文件名或分类")
+            .task { if !store.driveLoaded { await store.loadDrive() } }
             .sheet(item: $previewURL) { item in SafariSheet(url: item.url).ignoresSafeArea() }
             .refreshable { await store.loadDrive() }
             .confirmationDialog("删掉这个文件？", isPresented: Binding(
@@ -1086,41 +1122,6 @@ struct SpinningGearIcon: View {
 
 
 
-struct UserFilesView: View {
-    @EnvironmentObject var store: AdminStore
-    let name: String
-    var body: some View {
-        List {
-            Section("他的文件") {
-                if store.avatarFiles.contains(where: { ($0.name as NSString).lastPathComponent == name + ".jpg" }) {
-                    Label("头像 \(name).jpg", systemImage: "photo")
-                }
-                ForEach(store.ankiFiles.filter { ($0.name as NSString).lastPathComponent.hasPrefix(name + ".") }, id: \.name) { f in
-                    Label("学习同步包 \(f.name)", systemImage: "book")
-                }
-                if !store.avatarFiles.contains(where: { ($0.name as NSString).lastPathComponent == name + ".jpg" })
-                    && store.ankiFiles.filter({ ($0.name as NSString).lastPathComponent.hasPrefix(name + ".") }).isEmpty {
-                    Text("暂无文件").foregroundStyle(.secondary)
-                }
-            }
-            Section("网盘全部文件（团队协作共享）") {
-                ForEach(store.driveFiles, id: \.name) { f in
-                    Label {
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text((f.name as NSString).lastPathComponent).lineLimit(1)
-                            Text((f.name as NSString).deletingLastPathComponent)
-                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                        }
-                    } icon: { Image(systemName: "doc") }
-                }
-            }
-        }
-        .navigationTitle(name)
-    }
-}
-
-
-
 struct UsersView: View {
     @EnvironmentObject var store: AdminStore
     @State private var query = ""
@@ -1181,6 +1182,7 @@ struct UserDetailView: View {
         _permStudy = State(initialValue: user.perm_study ?? false)
     }
     @State private var status = ""
+    @State private var mediaExpanded = false
     @State private var savingPerms: Set<String> = []
     @State private var confirmDelete = false
     @Environment(\.dismiss) var dismiss
@@ -1199,9 +1201,9 @@ struct UserDetailView: View {
                 Button("要求再次验证学习图案") {
                     Task { status = await store.requireReverify(name: user.name) ? "已要求，下次进入学习区生效" : "保存失败" }
                 }
-                NavigationLink("查看他的文件") { UserFilesView(name: user.name) }
                 if !status.isEmpty { Text(status).font(.caption).foregroundStyle(.secondary) }
             }
+            userFilesSections
             if user.is_admin != true {
                 Section {
                     Button("删除用户", role: .destructive) { confirmDelete = true }
@@ -1224,6 +1226,81 @@ struct UserDetailView: View {
         }
         .frame(maxWidth: 900).frame(maxWidth: .infinity)
         .navigationTitle("用户权限")
+        .task { if !store.driveLoaded { await store.loadDrive() } }
+        .refreshable { await store.loadDrive(); await store.loadAllUsers() }
+    }
+    private func sizeText(_ bytes: Int64) -> String {
+        bytes > 0 ? ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) : "大小未知"
+    }
+    private func chineseName(_ f: DriveFile, kind: String) -> String {
+        let base = (f.name as NSString).lastPathComponent
+        let stem = (base as NSString).deletingPathExtension
+        let ext = (base as NSString).pathExtension
+        let isHash = stem.count >= 16 && stem.allSatisfy { $0.isHexDigit }
+        guard isHash else { return base }
+        return ext.isEmpty ? kind : "\(kind)（\(ext.uppercased())）"
+    }
+    @ViewBuilder private func userFileRow(_ f: DriveFile, kind: String, icon: String) -> some View {
+        HStack {
+            Image(systemName: icon).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(chineseName(f, kind: kind)).lineLimit(1)
+                Text("\((f.name as NSString).deletingLastPathComponent) · \(sizeText(f.size))")
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            .frame(minHeight: 44, alignment: .leading)
+        }
+    }
+    /// 按用户单独显示：他的学习区同步 + 他的网盘文件（v2.3.3）
+    @ViewBuilder private var userFilesSections: some View {
+        let files = store.filesForUser(user)
+        Section("他的学习区同步") {
+            if !store.driveLoaded {
+                Text(store.driveLoading ? "文件列表加载中…" : "文件列表还没加载，下拉或进网盘页刷新")
+                    .foregroundStyle(.secondary)
+            } else if files.ankiSync.isEmpty && files.ankiMedia.isEmpty {
+                Text("没匹配到他的学习同步数据。匹配按 uid 路径（<uid>/anki/），后端没返回 uid 时按账号名/显示名找；都没有说明他还没同步过，或文件不在这些路径下。")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                ForEach(files.ankiSync) { f in userFileRow(f, kind: "学习同步文件", icon: "graduationcap") }
+                if !files.ankiMedia.isEmpty {
+                    Button {
+                        mediaExpanded.toggle()
+                    } label: {
+                        HStack {
+                            Text("学习媒体：共 \(files.ankiMedia.count) 个 · \(sizeText(files.ankiMedia.reduce(Int64(0)) { $0 + $1.size }))")
+                            Spacer()
+                            Text(mediaExpanded ? "收起" : "展开").foregroundStyle(.secondary)
+                        }
+                        .frame(minHeight: 44).contentShape(Rectangle())
+                    }
+                    .foregroundStyle(.primary)
+                    if mediaExpanded {
+                        ForEach(Array(files.ankiMedia.prefix(50))) { f in
+                            userFileRow(f, kind: "学习媒体文件", icon: "photo.on.rectangle")
+                        }
+                        if files.ankiMedia.count > 50 {
+                            Text("只显示前 50 个，共 \(files.ankiMedia.count) 个")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        }
+        Section("他的网盘文件") {
+            if !store.driveLoaded {
+                Text(store.driveLoading ? "文件列表加载中…" : "文件列表还没加载")
+                    .foregroundStyle(.secondary)
+            } else if files.drive.isEmpty {
+                Text("没匹配到他的网盘文件（<uid>/files/ 下没有，或后端没返回 uid 且路径里没有账号名）。")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                ForEach(files.drive) { f in userFileRow(f, kind: "文件", icon: "doc") }
+            }
+            if let by = files.matchedBy {
+                Text("以上按\(by)匹配").font(.caption).foregroundStyle(.secondary)
+            }
+        }
     }
     @ViewBuilder func permToggle(_ label: String, _ key: String, _ value: Binding<Bool>) -> some View {
         Toggle(label, isOn: Binding(get: { user.is_admin == true || value.wrappedValue },
@@ -1376,6 +1453,8 @@ struct WeatherMapCard: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var temps: [Double]? = nil
     @State private var loadFailed = false
+    @State private var loading = false
+    @State private var updatedAt: Date?
     @State private var scale: CGFloat = 1
     @State private var lastScale: CGFloat = 1
     @State private var offset: CGSize = .zero
@@ -1478,8 +1557,10 @@ struct WeatherMapCard: View {
                         let temp = (temps != nil && temps!.count == Self.cities.count)
                             ? temps![dot.nearest] : rowTemps[dot.row]
                         let heat = min(max((temp - 15) / 25, 0), 1)
-                        let alpha = min((colorScheme == .dark ? 0.34 : 0.27) * dot.fade * (0.80 + 0.70 * heat), 0.62)
-                        let r = cell * 0.30 * (0.90 + 0.50 * heat)
+                        // v2.3.3：旧版透明度太低（浅色 0.27×渐淡，左侧几乎看不见），
+                        // 提高基数并设下限，深浅都看得清；点也放大一圈不糊成一片。
+                        let alpha = min(max((colorScheme == .dark ? 0.70 : 0.66) * (0.50 + 0.50 * dot.fade) * (0.85 + 0.45 * heat), 0.42), 0.97)
+                        let r = cell * 0.38 * (0.90 + 0.40 * heat)
                         let rect = CGRect(x: (CGFloat(dot.col) + 0.5) * cell - r,
                                           y: (CGFloat(dot.row) + 0.5) * cell - r,
                                           width: r * 2, height: r * 2)
@@ -1504,7 +1585,7 @@ struct WeatherMapCard: View {
                             }
                         }
                         .onEnded { _ in lastScale = scale }
-                        .simultaneously(with: DragGesture(minimumDistance: scale > 1 ? 8 : 10000)
+                        .simultaneously(with: DragGesture(minimumDistance: scale > 1 ? 8 : 10000)  // 未放大不抢页面滚动
                             .onChanged { value in
                                 guard scale > 1 else { return }
                                 // v2.3.0 限幅按实际卡片尺寸（iPad 大卡能拖到边，手机不露白）
@@ -1523,10 +1604,19 @@ struct WeatherMapCard: View {
                 }
             }
             .aspectRatio(120.0/50.0, contentMode: .fit)
+            // 温度图例：颜色对应多少度一眼看懂
+            HStack(spacing: 6) {
+                Text("-10℃").font(.caption2).foregroundStyle(.secondary)
+                LinearGradient(colors: [-10, 0, 10, 20, 28, 36].map { tempColor(Double($0)) },
+                               startPoint: .leading, endPoint: .trailing)
+                    .frame(height: 6).clipShape(Capsule())
+                Text("36℃").font(.caption2).foregroundStyle(.secondary)
+            }
             HStack {
-                Text(temps != nil ? "Open-Meteo 实时 · 双指放大拖动 · 双击还原"
+                if loading { ProgressView().controlSize(.small) }
+                Text(temps != nil ? "Open-Meteo 实时\(updatedAt.map { " · \(Self.timeText($0)) 更新" } ?? "") · 双指放大拖动 · 双击还原"
                      : loadFailed ? "气温没拉到（图上是纬度模拟色，不是实时）"
-                     : "Open-Meteo 加载中 · 双指放大")
+                     : "Open-Meteo 加载中…")
                     .font(.caption).foregroundStyle(loadFailed && temps == nil ? Color.red : Color.secondary)
                 if loadFailed && temps == nil {
                     Button("重试") { Task { await load() } }.font(.caption)
@@ -1534,8 +1624,13 @@ struct WeatherMapCard: View {
             }
         }
         .padding(20).frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 36))
-        .task { await load() }
+        .background(colorScheme == .dark ? Color(white: 0.07) : Color.white,
+                    in: RoundedRectangle(cornerRadius: 36))
+        .overlay(RoundedRectangle(cornerRadius: 36)
+            .strokeBorder(Color.primary.opacity(0.08)))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(temps != nil ? "全球实时气温地图，已加载" : "全球气温地图，实时数据未加载")
+        .task { if temps == nil { await load() } }
     }
     private static let tempStops: [(Double, (Double, Double, Double))] = [
         (-30,(0.11,0.31,0.85)),(-15,(0.23,0.51,0.96)),(0,(0.22,0.74,0.97)),
@@ -1552,20 +1647,34 @@ struct WeatherMapCard: View {
         }
         return .red
     }
+    static func timeText(_ d: Date) -> String {
+        let f = DateFormatter(); f.dateFormat = "HH:mm"; return f.string(from: d)
+    }
     func load() async {
-        loadFailed = false
+        loading = true; loadFailed = false
+        defer { loading = false }
         let lats = Self.cities.map { String($0.0) }.joined(separator: ",")
         let lons = Self.cities.map { String($0.1) }.joined(separator: ",")
         guard let url = URL(string: "https://api.open-meteo.com/v1/forecast?latitude=\(lats)&longitude=\(lons)&current=temperature_2m") else { loadFailed = true; return }
         var weatherReq = URLRequest(url: url); weatherReq.timeoutInterval = 15
-        guard let (data, _) = try? await URLSession.shared.data(for: weatherReq),
-              let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]], arr.count == Self.cities.count else { loadFailed = true; return }
-        var out: [Double] = []
-        for item in arr {
-            guard let cur = item["current"] as? [String: Any], let v = cur["temperature_2m"] as? Double else { loadFailed = true; return }
-            out.append(v)
+        guard let (data, resp) = try? await URLSession.shared.data(for: weatherReq),
+              (200..<300).contains((resp as? HTTPURLResponse)?.statusCode ?? 0),
+              let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            loadFailed = true; return
         }
-        temps = out
+        // 单个城市缺数据不整图失败：缺的用已拿到城市的平均值补，半数以上失败才算失败
+        var values: [Double?] = Array(repeating: nil, count: Self.cities.count)
+        for (i, item) in arr.prefix(Self.cities.count).enumerated() {
+            if let cur = item["current"] as? [String: Any],
+               let v = (cur["temperature_2m"] as? NSNumber)?.doubleValue {
+                values[i] = v
+            }
+        }
+        let got = values.compactMap { $0 }
+        guard got.count >= Self.cities.count / 2 else { loadFailed = true; return }
+        let avg = got.reduce(0, +) / Double(got.count)
+        temps = values.map { $0 ?? avg }
+        updatedAt = Date()
     }
 }
 

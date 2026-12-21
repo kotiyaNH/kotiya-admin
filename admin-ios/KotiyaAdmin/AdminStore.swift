@@ -3,19 +3,19 @@ import Security
 import UserNotifications
 import WebKit
 
-struct DriveFile: Identifiable, Decodable {
+struct DriveFile: Identifiable, Codable, Equatable {
     let name: String
     /// Storage list returns id == nil for folders (e.g. avatars/).
     let fileId: String?
     /// v2.3.2：Storage list 返回的 metadata（含大小），汇总占用用；旧数据可能缺失。
     let metadata: Metadata?
-    struct Metadata: Decodable { let size: Int64?; let mimetype: String? }
+    struct Metadata: Codable, Equatable { let size: Int64?; let mimetype: String? }
     var size: Int64 { metadata?.size ?? 0 }
     var id: String { name }
     enum CodingKeys: String, CodingKey { case name; case fileId = "id"; case metadata }
 }
 
-struct GuestMessage: Identifiable, Decodable {
+struct GuestMessage: Identifiable, Codable {
     let id: Int
     let name: String
     let text: String
@@ -31,12 +31,21 @@ struct GuestMessage: Identifiable, Decodable {
     }
 }
 
-struct AdminUser: Identifiable, Decodable {
+struct AdminUser: Identifiable, Codable {
     let account: String?; let display_name: String?; let kind: String?
     let is_admin: Bool?; let created_at: String?; let last_sign_in_at: String?
     let perm_drive: Bool?; let perm_drive_upload: Bool?; let perm_study: Bool?
-    var id: String { account ?? display_name ?? "unknown-\(created_at ?? "no-date")" }
+    /// v2.3.3：后端若返回 uid（id/user_id/uid 任一），按它匹配 <uid>/files、<uid>/anki；
+    /// 没返回就退回账号名/显示名匹配，匹配不到界面明说，不假装。
+    let authId: String?; let user_id: String?; let uid: String?
+    enum CodingKeys: String, CodingKey {
+        case account, display_name, kind, is_admin, created_at, last_sign_in_at
+        case perm_drive, perm_drive_upload, perm_study, user_id, uid
+        case authId = "id"
+    }
+    var id: String { authId ?? user_id ?? uid ?? account ?? display_name ?? "unknown-\(created_at ?? "no-date")" }
     var name: String { display_name ?? account ?? "未命名" }
+    var uidCandidates: [String] { [authId, user_id, uid].compactMap { $0 }.filter { !$0.isEmpty } }
 }
 
 /// 前台也展示新留言横幅（默认前台不展示，等于没通知）。
@@ -101,14 +110,84 @@ final class AdminStore: ObservableObject {
     @Published var usersLoaded = false
     @Published var gateLoaded = false
 
-    @Published var sessionValidated: Bool = false  // 冷启动旧 token 必须复验管理员后才进后台
+    /// v2.3.3：有效 token 直接进后台，不再每次冷启动闪验证页；
+    /// 只有 token 过期/临近过期才走复验（刷新+管理员校验）。
+    /// 安全取舍：被降权后最迟在 token 过期或下次后台刷新拉用户列表 403 时被踢，
+    /// 换来每次打开秒进；面容锁仍按用户设置（默认关）。
+    @Published var sessionValidated: Bool = false
+    @Published var cacheSavedAt: Date?
+    var cacheText: String? {
+        guard let d = cacheSavedAt else { return nil }
+        let f = DateFormatter(); f.dateFormat = "HH:mm"
+        return "显示 \(f.string(from: d)) 的缓存，后台更新中…"
+    }
     @Published var validatingSession = false
     @Published var sessionValidationError: String?
     private var sessionSeq = 0  // 会话代次：退出/换号后旧刷新/旧请求结果作废
     var isLoggedIn: Bool { token != nil && sessionValidated }
     init() {
         UNUserNotificationCenter.current().delegate = NotifyDelegate.shared
-        if token == nil { sessionValidated = false }
+        if let token, !Self.tokenExpiredOrNear(token) {
+            sessionValidated = true  // 有效会话秒进，数据先读缓存再后台刷新
+            loadCache()
+        } else {
+            sessionValidated = false
+        }
+    }
+
+    /// 解析 JWT exp（不验签，只判过期；真伪由服务端请求把关）。
+    static func tokenExpiredOrNear(_ jwt: String) -> Bool {
+        let parts = jwt.split(separator: ".")
+        guard parts.count == 3 else { return true }
+        var b64 = String(parts[1])
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        while b64.count % 4 != 0 { b64 += "=" }
+        guard let data = Data(base64Encoded: b64),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let exp = (obj["exp"] as? NSNumber)?.doubleValue else { return true }
+        return exp < Date().timeIntervalSince1970 + 60
+    }
+
+    // MARK: - 本地持久缓存（进页先显示，后台刷新覆盖；退出即删）
+    private struct CacheSnapshot: Codable {
+        var messages: [GuestMessage]; var messageTotal: Int
+        var announcement: String; var allUsers: [AdminUser]
+        var driveFiles: [DriveFile]; var ankiFiles: [DriveFile]
+        var avatarFiles: [DriveFile]; var pageVersion: String
+        var gateEnabled: Bool; var savedAt: Date
+    }
+    private static var cacheURL: URL {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("kotiya-admin-cache.json")
+    }
+    private func loadCache() {
+        guard let data = try? Data(contentsOf: Self.cacheURL),
+              let s = try? JSONDecoder().decode(CacheSnapshot.self, from: data) else { return }
+        messages = s.messages; messageTotal = s.messageTotal
+        announcement = s.announcement  // 只显示，announcementLoaded 仍 false，刷新成功前不能发布防覆盖
+        allUsers = s.allUsers
+        driveFiles = s.driveFiles; ankiFiles = s.ankiFiles; avatarFiles = s.avatarFiles
+        pageVersion = s.pageVersion; gateEnabled = s.gateEnabled
+        messagesLoaded = true; usersLoaded = true; driveLoaded = true
+        cacheSavedAt = s.savedAt
+    }
+    func saveCache() {
+        guard token != nil else { return }
+        let s = CacheSnapshot(messages: messages, messageTotal: messageTotal,
+                              announcement: announcement, allUsers: allUsers,
+                              driveFiles: driveFiles, ankiFiles: ankiFiles,
+                              avatarFiles: avatarFiles, pageVersion: pageVersion,
+                              gateEnabled: gateEnabled, savedAt: Date())
+        if let data = try? JSONEncoder().encode(s) {
+            try? data.write(to: Self.cacheURL, options: .atomic)
+            cacheSavedAt = s.savedAt
+        }
+    }
+    private func clearCache() {
+        try? FileManager.default.removeItem(at: Self.cacheURL)
+        cacheSavedAt = nil
     }
 
     private func request(_ path: String, method: String = "GET",
@@ -175,6 +254,7 @@ final class AdminStore: ObservableObject {
         // 换号隔离：先作废旧会话，校验期间绝不用旧 refresh token
         sessionSeq += 1
         refreshTask?.cancel(); refreshTask = nil
+        clearCache()  // 换号不留上一账号缓存
         token = nil; sessionValidated = false
         Keychain.delete("adminToken"); Keychain.delete("adminRefresh")
         do {
@@ -217,7 +297,8 @@ final class AdminStore: ObservableObject {
     /// 冷启动复验：刷新后确认仍是管理员才进后台。
     /// 网络失败保留会话可重试；服务端明确拒绝才清会话。
     func validateStoredSession() async {
-        guard token != nil, !sessionValidated, !validatingSession else { return }
+        guard let token, !sessionValidated, !validatingSession else { return }
+        if !Self.tokenExpiredOrNear(token) { sessionValidated = true; return }
         validatingSession = true; sessionValidationError = nil
         defer { validatingSession = false }
         let seq = sessionSeq
@@ -254,6 +335,7 @@ final class AdminStore: ObservableObject {
         refreshTask?.cancel(); refreshTask = nil
         token = nil; sessionValidated = false
         validatingSession = false; sessionValidationError = nil
+        clearCache()  // 缓存含留言/用户/文件名，退出即删不残留
         messages = []; messageTotal = 0; allUsers = []; announcement = ""
         driveFiles = []; ankiFiles = []; avatarFiles = []
         errorText = nil; usersError = nil
@@ -363,13 +445,23 @@ final class AdminStore: ObservableObject {
             UserDefaults.standard.set(latestId, forKey: "lastMsgId")
         }
     }
-    private var refreshAllInFlight = false
+    private var refreshAllTask: Task<Void, Never>?
+    private var refreshAllGeneration = 0
+    /// v2.3.3：合并并发调用而不是直接丢弃——旧版去重 return + 视图 .task
+    /// 随页面切换被取消，首次加载被误杀，进页没东西要手动下拉。
+    /// 现在跑在独立 Task 里（不随视图取消），后来者等同一次完成。
     func refreshAll() async {
-        if refreshAllInFlight { return }  // 登录后界面 .task 与登录内调用去重
-        refreshAllInFlight = true
-        defer { refreshAllInFlight = false }
+        if let t = refreshAllTask { await t.value; return }
+        refreshAllGeneration += 1
+        let gen = refreshAllGeneration
+        let t = Task { await self.performRefreshAll() }
+        refreshAllTask = t
+        await t.value
+        if refreshAllGeneration == gen { refreshAllTask = nil }
+    }
+    private func performRefreshAll() async {
         await refreshNotifyStatus()
-        _ = await refreshSession()
+        if let token, Self.tokenExpiredOrNear(token) { _ = await refreshSession() }
         await withTaskGroup(of: Void.self) { group in
             group.addTask { await self.loadMessages() }
             group.addTask { await self.loadAnnouncement() }
@@ -377,6 +469,7 @@ final class AdminStore: ObservableObject {
             group.addTask { await self.loadGate() }
             group.addTask { await self.loadAllUsers() }
         }
+        saveCache()
     }
 
     func loadDrive() async {
@@ -394,7 +487,7 @@ final class AdminStore: ObservableObject {
                     && ($0.name as NSString).lastPathComponent != ".emptyFolderPlaceholder"
             }
             ankiFiles = all.filter { $0.name.hasPrefix("anki/") || $0.name.contains("/anki/") }
-            driveLoaded = true; driveError = nil
+            driveLoaded = true; driveError = nil; saveCache()
         } catch {
             guard seq == driveLoadSeq, sSeq == sessionSeq else { return }
             driveError = "网盘列表加载失败，下拉重试。"
@@ -555,7 +648,7 @@ final class AdminStore: ObservableObject {
             let total = await fetchMessageTotal()
             guard seq == messageLoadSeq, sSeq == sessionSeq else { return }
             messageTotal = total ?? messages.count
-            messagesLoaded = true; messagesError = nil
+            messagesLoaded = true; messagesError = nil; saveCache()
             await refreshNotifyStatus()
             notifyNewMessages()
         } catch {
@@ -606,7 +699,7 @@ final class AdminStore: ObservableObject {
             let rows = try JSONDecoder().decode([Row].self, from: data)
             guard seq == announcementLoadSeq, sSeq == sessionSeq else { return }
             announcement = rows.first?.value ?? ""
-            announcementLoaded = true; announcementError = nil
+            announcementLoaded = true; announcementError = nil; saveCache()
         } catch {
             if seq == announcementLoadSeq, sSeq == sessionSeq {
                 announcementError = "公告加载失败，先下拉刷新，加载成功前不能发布。"
@@ -648,10 +741,16 @@ extension AdminStore {
             let loaded = try JSONDecoder().decode([AdminUser].self, from: data)
             guard seq == usersLoadSeq, sSeq == sessionSeq else { return }
             allUsers = loaded
-            usersError = nil; usersLoaded = true
+            usersError = nil; usersLoaded = true; saveCache()
         } catch {
             if seq == usersLoadSeq, sSeq == sessionSeq {
-                usersError = "全部用户加载失败，下拉重试。"
+                if (error as NSError).code == 403 {
+                    // 后台刷新发现已被降权：踢回登录，不留假后台
+                    logout()
+                    errorText = "账号已被降权或登录失效，请重新登录。"
+                } else {
+                    usersError = "全部用户加载失败，下拉重试。"
+                }
             }
         }
     }
@@ -735,6 +834,47 @@ extension AdminStore {
             try ("\u{FEFF}" + exportCSV()).write(to: url, atomically: true, encoding: .utf8)
             return url
         } catch { settingsError = "CSV 生成失败。"; return nil }
+    }
+}
+
+extension AdminStore {
+    struct UserFiles {
+        var drive: [DriveFile] = []        // 他的网盘文件 <uid>/files/
+        var ankiSync: [DriveFile] = []     // 学习同步包（非媒体）
+        var ankiMedia: [DriveFile] = []    // 学习媒体（只汇总展示）
+        var avatars: [DriveFile] = []
+        var matchedBy: String?             // 匹配依据：uid / 账号名 / 显示名
+        var isEmpty: Bool { drive.isEmpty && ankiSync.isEmpty && ankiMedia.isEmpty && avatars.isEmpty }
+    }
+    /// 按用户单独归类：优先 uid 路径段，其次账号名/显示名路径段或旧版 name. 前缀。
+    func filesForUser(_ u: AdminUser) -> UserFiles {
+        var out = UserFiles()
+        let uidKeys = u.uidCandidates.map { $0.lowercased() }
+        let nameKeys = [u.account, u.display_name].compactMap { $0 }
+            .map { $0.lowercased() }.filter { !$0.isEmpty }
+        func belongs(_ f: DriveFile, keys: [String]) -> Bool {
+            let parts = f.name.lowercased().split(separator: "/").map(String.init)
+            if parts.contains(where: { keys.contains($0) }) { return true }
+            let base = (f.name as NSString).lastPathComponent.lowercased()
+            return keys.contains { base.hasPrefix($0 + ".") }
+        }
+        for keys in [uidKeys, nameKeys] where !keys.isEmpty {
+            let d = driveFiles.filter { belongs($0, keys: keys) }
+            let a = ankiFiles.filter { belongs($0, keys: keys) }
+            if !d.isEmpty || !a.isEmpty {
+                out.drive = d
+                out.ankiMedia = a.filter { $0.name.contains("/media/") || $0.name.hasPrefix("media/") }
+                out.ankiSync = a.filter { !out.ankiMedia.contains($0) }
+                out.matchedBy = keys == uidKeys ? "uid" : "账号名/显示名"
+                break
+            }
+        }
+        let avatarNames = Set(nameKeys.map { $0 + ".jpg" } + uidKeys.map { $0 + ".jpg" })
+        out.avatars = avatarFiles.filter {
+            avatarNames.contains(($0.name as NSString).lastPathComponent.lowercased())
+        }
+        if out.matchedBy == nil && !out.avatars.isEmpty { out.matchedBy = "账号名/显示名" }
+        return out
     }
 }
 
