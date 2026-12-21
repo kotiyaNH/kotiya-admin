@@ -551,7 +551,7 @@ struct SettingsView: View {
                     Button("退出登录", role: .destructive) { store.logout() }
                 }
                 Section {
-                    Text("kotiya 管理后台 v2.3.1 · 原生 SwiftUI · iPad 双栏")
+                    Text("kotiya 管理后台 v2.3.2 · 原生 SwiftUI · iPad 双栏")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -767,79 +767,202 @@ struct SpinningGear: View {
     }
 }
 
+/// v2.3.2 网盘分类：用户上传 / 学习同步包 / 学习媒体（折叠）/ 头像 / 其他，
+/// 哈希文件名给中文注解，顶部汇总卡 + 搜索，媒体几千条不一次渲染。
 struct DriveView: View {
     @EnvironmentObject var store: AdminStore
     @State private var pendingDelete: DriveFile?
     @State private var previewURL: IdentifiableURL?
     @State private var previewingName: String?
+    @State private var query = ""
+    @State private var mediaExpanded = false
+    @State private var mediaLimit = 50
+
+    private struct Category {
+        let title: String; let icon: String; let note: String
+        let files: [DriveFile]; let deletable: Bool
+    }
+    private func isMedia(_ f: DriveFile) -> Bool {
+        f.name.contains("/media/") || f.name.hasPrefix("media/")
+    }
+    private var allCategories: [Category] {
+        let user = store.driveFiles.filter {
+            $0.name.contains("/files/") || $0.name.hasPrefix("files/")
+        }
+        let other = store.driveFiles.filter {
+            !$0.name.contains("/files/") && !$0.name.hasPrefix("files/")
+        }
+        return [
+            Category(title: "网盘文件（用户上传）", icon: "doc",
+                     note: "用户在网站网盘上传的文件，可点开预览、可删除。",
+                     files: user, deletable: true),
+            Category(title: "学习同步包", icon: "graduationcap",
+                     note: "学习区同步数据，防误删，不提供删除。",
+                     files: store.ankiFiles.filter { !isMedia($0) }, deletable: false),
+            Category(title: "学习媒体", icon: "photo.on.rectangle",
+                     note: "卡片图片/音频，文件名是哈希，默认折叠；请勿手动删除。",
+                     files: store.ankiFiles.filter { isMedia($0) }, deletable: false),
+            Category(title: "头像", icon: "person.crop.circle",
+                     note: "用户头像（assets 桶），只查看。",
+                     files: store.avatarFiles, deletable: false),
+            Category(title: "其他", icon: "folder",
+                     note: "不属于以上分类的文件，可预览、可删除，删前请确认。",
+                     files: other, deletable: true),
+        ]
+    }
+    private func matches(_ f: DriveFile, _ cat: Category) -> Bool {
+        query.isEmpty
+            || f.name.localizedCaseInsensitiveContains(query)
+            || cat.title.localizedCaseInsensitiveContains(query)
+            || displayName(f, cat).localizedCaseInsensitiveContains(query)
+    }
+    private func sizeText(_ bytes: Int64) -> String {
+        bytes > 0 ? ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) : "大小未知"
+    }
+    /// 哈希名（≥16 位十六进制）给中文名，普通文件保留原名。
+    private func displayName(_ f: DriveFile, _ cat: Category) -> String {
+        let base = (f.name as NSString).lastPathComponent
+        let stem = (base as NSString).deletingPathExtension
+        let ext = (base as NSString).pathExtension
+        let isHash = stem.count >= 16 && stem.allSatisfy { $0.isHexDigit }
+        guard isHash else { return base }
+        let kind = cat.title.hasPrefix("学习媒体") ? "学习媒体文件"
+            : cat.title.hasPrefix("学习同步") ? "学习同步文件"
+            : cat.title.hasPrefix("头像") ? "用户头像" : "文件"
+        return ext.isEmpty ? kind : "\(kind)（\(ext.uppercased())）"
+    }
+    private func subText(_ f: DriveFile) -> String {
+        let base = (f.name as NSString).lastPathComponent
+        let stem = (base as NSString).deletingPathExtension
+        var parts: [String] = []
+        let dir = (f.name as NSString).deletingLastPathComponent
+        if !dir.isEmpty && dir != "." { parts.append(dir) }
+        if stem.count >= 16 && stem.allSatisfy({ $0.isHexDigit }) {
+            parts.append("哈希 \(stem.prefix(8))…")
+        }
+        parts.append(sizeText(f.size))
+        return parts.joined(separator: " · ")
+    }
+
+    @ViewBuilder
+    private func fileRow(_ f: DriveFile, _ cat: Category) -> some View {
+        HStack {
+            Image(systemName: cat.icon).foregroundStyle(.secondary)
+            if cat.deletable {
+                Button {
+                    previewingName = f.name
+                    Task {
+                        let url = await store.signedURL(path: f.name)
+                        guard previewingName == f.name else { return }
+                        previewingName = nil
+                        previewURL = url.map(IdentifiableURL.init)
+                    }
+                } label: {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(displayName(f, cat)).lineLimit(1)
+                        Text(subText(f)).font(.caption)
+                            .foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    .frame(minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .foregroundStyle(.primary)
+                .accessibilityLabel("预览文件 \(displayName(f, cat))")
+            } else {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(displayName(f, cat)).lineLimit(1)
+                    Text(subText(f)).font(.caption)
+                        .foregroundStyle(.secondary).lineLimit(1)
+                }
+                .frame(minHeight: 44, alignment: .leading)
+            }
+            Spacer()
+            if previewingName == f.name { ProgressView() }
+            if cat.deletable {
+                Button(role: .destructive) { pendingDelete = f } label: {
+                    Image(systemName: "trash")
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("删除文件 \(displayName(f, cat))")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func categorySection(_ cat: Category) -> some View {
+        let shown = cat.files.filter { matches($0, cat) }
+        if query.isEmpty || !shown.isEmpty {
+                Section {
+                    if cat.title == "学习媒体" && !mediaExpanded && query.isEmpty {
+                        Button {
+                            mediaExpanded = true
+                        } label: {
+                            HStack {
+                                Text("已折叠：共 \(cat.files.count) 个 · \(sizeText(cat.files.reduce(Int64(0)) { $0 + $1.size }))")
+                                Spacer()
+                                Text("展开").foregroundStyle(.secondary)
+                                Image(systemName: "chevron.right")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(minHeight: 44).contentShape(Rectangle())
+                        }
+                        .foregroundStyle(.primary)
+                    } else if shown.isEmpty {
+                        Text("暂无").foregroundStyle(.secondary)
+                    } else {
+                        let limit = cat.title == "学习媒体" ? mediaLimit : shown.count
+                        ForEach(Array(shown.prefix(limit))) { f in
+                            fileRow(f, cat)
+                        }
+                        if cat.title == "学习媒体" && shown.count > mediaLimit {
+                            Button("再显示 50 个（已显示 \(min(mediaLimit, shown.count))/\(shown.count)）") {
+                                mediaLimit += 50
+                            }
+                        }
+                        if cat.title == "学习媒体" && mediaExpanded && query.isEmpty {
+                            Button("收起学习媒体") {
+                                mediaExpanded = false; mediaLimit = 50
+                            }
+                        }
+                    }
+                } header: {
+                    Text("\(cat.title)（\(cat.files.count)）")
+            } footer: {
+                Text(cat.note)
+            }
+        }
+    }
+
     var body: some View {
+        let cats = allCategories
+        let totalCount = cats.reduce(0) { $0 + $1.files.count }
+        let totalSize = cats.reduce(Int64(0)) { $0 + $1.files.reduce(Int64(0)) { $0 + $1.size } }
         NavigationStack {
             Form {
-                Section("网盘文件（\(store.driveFiles.count)）") {
-                    if store.driveFiles.isEmpty {
-                        Text(store.driveLoading && !store.driveLoaded ? "加载中…"
-                             : store.driveError != nil && !store.driveLoaded ? "加载失败，下拉重试"
-                             : "暂无文件").foregroundStyle(.secondary)
+                Section("汇总") {
+                    LabeledContent("总文件", value: "\(totalCount) 个")
+                    LabeledContent("总占用", value: sizeText(totalSize))
+                    ForEach(cats, id: \.title) { cat in
+                        LabeledContent {
+                            Text("\(cat.files.count) 个 · \(sizeText(cat.files.reduce(Int64(0)) { $0 + $1.size }))")
+                        } label: { Label(cat.title, systemImage: cat.icon) }
                     }
-                    ForEach(store.driveFiles) { f in
-                        HStack {
-                            Image(systemName: "doc").foregroundStyle(.secondary)
-                            Button {
-                                previewingName = f.name
-                                Task {
-                                    let url = await store.signedURL(path: f.name)
-                                    guard previewingName == f.name else { return }
-                                    previewingName = nil
-                                    previewURL = url.map(IdentifiableURL.init)
-                                }
-                            } label: {
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text((f.name as NSString).lastPathComponent).lineLimit(1)
-                                    let dir = (f.name as NSString).deletingLastPathComponent
-                                    if !dir.isEmpty && dir != "." {
-                                        Text(dir).font(.caption)
-                                            .foregroundStyle(.secondary).lineLimit(1)
-                                    }
-                                }
-                                .frame(minHeight: 44, alignment: .leading)
-                                .contentShape(Rectangle())
-                            }
-                            .foregroundStyle(.primary)
-                            .accessibilityLabel("预览文件 \((f.name as NSString).lastPathComponent)")
-                            Spacer()
-                            if previewingName == f.name { ProgressView() }
-                            Button(role: .destructive) { pendingDelete = f } label: {
-                                Image(systemName: "trash")
-                                    .frame(width: 44, height: 44)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.borderless)
-                            .accessibilityLabel("删除文件 \((f.name as NSString).lastPathComponent)")
-                        }
+                    if store.driveLoading && !store.driveLoaded {
+                        Text("加载中…").foregroundStyle(.secondary)
+                    } else if store.driveError != nil && !store.driveLoaded {
+                        Text("加载失败，下拉重试").foregroundStyle(.secondary)
                     }
                 }
-                Section("学习同步包（防误删）") {
-                    if store.ankiFiles.isEmpty {
-                        Text(store.driveLoading && !store.driveLoaded ? "加载中…" : "暂无同步包")
-                            .foregroundStyle(.secondary)
-                    }
-                    ForEach(store.ankiFiles) { f in
-                        HStack {
-                            Image(systemName: "graduationcap").foregroundStyle(.secondary)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text((f.name as NSString).lastPathComponent).lineLimit(1)
-                                Text((f.name as NSString).deletingLastPathComponent)
-                                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                            }
-                        }
-                    }
-                }
+                ForEach(cats, id: \.title) { cat in categorySection(cat) }
                 if let err = store.driveError {
                     Section { Text(err).foregroundStyle(.red) }
                 }
             }
             .frame(maxWidth: 900).frame(maxWidth: .infinity)
             .navigationTitle("网盘")
+            .searchable(text: $query, prompt: "搜文件名或分类")
             .sheet(item: $previewURL) { item in SafariSheet(url: item.url).ignoresSafeArea() }
             .refreshable { await store.loadDrive() }
             .confirmationDialog("删掉这个文件？", isPresented: Binding(

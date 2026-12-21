@@ -7,8 +7,12 @@ struct DriveFile: Identifiable, Decodable {
     let name: String
     /// Storage list returns id == nil for folders (e.g. avatars/).
     let fileId: String?
+    /// v2.3.2：Storage list 返回的 metadata（含大小），汇总占用用；旧数据可能缺失。
+    let metadata: Metadata?
+    struct Metadata: Decodable { let size: Int64?; let mimetype: String? }
+    var size: Int64 { metadata?.size ?? 0 }
     var id: String { name }
-    enum CodingKeys: String, CodingKey { case name; case fileId = "id" }
+    enum CodingKeys: String, CodingKey { case name; case fileId = "id"; case metadata }
 }
 
 struct GuestMessage: Identifiable, Decodable {
@@ -418,20 +422,29 @@ final class AdminStore: ObservableObject {
         req.setValue(anonKey, forHTTPHeaderField: "apikey")
         req.setValue("Bearer " + (token ?? anonKey), forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONSerialization.data(withJSONObject:
-            ["prefix": prefix, "limit": 1000,
-             "sortBy": ["column": "name", "order": "asc"]])
-        var (data, resp) = try await URLSession.shared.data(for: req)
-        if (resp as? HTTPURLResponse)?.statusCode == 401, await refreshSession() {
-            req.setValue("Bearer " + (token ?? anonKey), forHTTPHeaderField: "Authorization")
-            (data, resp) = try await URLSession.shared.data(for: req)
+        // v2.3.2：分页拉满（学习媒体一个目录几千条，旧版 limit 1000 静默截断，数量/占用都不准）
+        var all: [DriveFile] = []
+        var offset = 0
+        while true {
+            req.httpBody = try JSONSerialization.data(withJSONObject:
+                ["prefix": prefix, "limit": 1000, "offset": offset,
+                 "sortBy": ["column": "name", "order": "asc"]])
+            var (data, resp) = try await URLSession.shared.data(for: req)
+            if (resp as? HTTPURLResponse)?.statusCode == 401, await refreshSession() {
+                req.setValue("Bearer " + (token ?? anonKey), forHTTPHeaderField: "Authorization")
+                (data, resp) = try await URLSession.shared.data(for: req)
+            }
+            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                throw NSError(domain: "KotiyaAdmin", code: code,
+                              userInfo: [NSLocalizedDescriptionKey: "HTTP \(code)"])
+            }
+            let page = try JSONDecoder().decode([DriveFile].self, from: data)
+            all += page
+            if page.count < 1000 { break }
+            offset += page.count
         }
-        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            throw NSError(domain: "KotiyaAdmin", code: code,
-                          userInfo: [NSLocalizedDescriptionKey: "HTTP \(code)"])
-        }
-        return try JSONDecoder().decode([DriveFile].self, from: data)
+        return all
     }
 
     /// 递归列全部文件，返回完整路径（prefix + name）；深度封顶防环。
@@ -440,7 +453,7 @@ final class AdminStore: ObservableObject {
         var out: [DriveFile] = []
         for e in entries {
             if e.fileId != nil {
-                out.append(DriveFile(name: prefix + e.name, fileId: e.fileId))
+                out.append(DriveFile(name: prefix + e.name, fileId: e.fileId, metadata: e.metadata))
             } else if depth < 4 {
                 out += try await listStorageRecursive(bucket: bucket, prefix: prefix + e.name + "/", depth: depth + 1)
             }
