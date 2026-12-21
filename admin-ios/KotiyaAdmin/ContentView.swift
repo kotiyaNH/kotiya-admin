@@ -557,7 +557,7 @@ struct SettingsView: View {
                     Button("退出登录", role: .destructive) { store.logout() }
                 }
                 Section {
-                    Text("kotiya 管理后台 v2.3.3 · 原生 SwiftUI · iPad 双栏")
+                    Text("kotiya 管理后台 v2.3.4 · 原生 SwiftUI · iPad 双栏")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -788,21 +788,31 @@ struct DriveView: View {
     private struct Category {
         let title: String; let icon: String; let note: String
         let files: [DriveFile]; let deletable: Bool
+        var legacy = false  // v2.3.4：旧路径区，行内标注「旧路径」
+    }
+    /// 旧路径：迁移前 files/、anki/ 根路径，或旧路径区里的文件（根目录/avatars/ 等）。
+    private func isLegacyPath(_ f: DriveFile, _ cat: Category) -> Bool {
+        cat.legacy || f.name.hasPrefix("files/") || f.name.hasPrefix("anki/")
     }
     private func isMedia(_ f: DriveFile) -> Bool {
         f.name.contains("/media/") || f.name.hasPrefix("media/")
     }
     private var allCategories: [Category] {
+        // v2.3.4：新路径 <uid>/files/ 进网盘文件区；旧路径 files/、根目录、
+        // avatars/ 等单独标注显示，不再沉进系统文件的「其他」里藏没。
         let user = store.driveFiles.filter {
-            $0.name.contains("/files/") || $0.name.hasPrefix("files/")
+            $0.name.contains("/files/") && !$0.name.hasPrefix("files/")
         }
-        let other = store.driveFiles.filter {
-            !$0.name.contains("/files/") && !$0.name.hasPrefix("files/")
+        let legacy = store.driveFiles.filter {
+            $0.name.hasPrefix("files/") || !$0.name.contains("/files/")
         }
         return [
             Category(title: "网盘文件（用户上传）", icon: "doc",
                      note: "用户在网站网盘上传的文件，可点开预览、可删除。",
                      files: user, deletable: true),
+            Category(title: "旧路径网盘文件", icon: "archivebox",
+                     note: "迁移前旧路径（files/、根目录、avatars/ 等）下的用户文件，单独列在这里，不藏进系统文件；可预览、可删除，删前请确认。",
+                     files: legacy, deletable: true, legacy: true),
             Category(title: "学习同步包", icon: "graduationcap",
                      note: "学习区同步数据，防误删，不提供删除。",
                      files: store.ankiFiles.filter { !isMedia($0) }, deletable: false),
@@ -812,9 +822,6 @@ struct DriveView: View {
             Category(title: "头像", icon: "person.crop.circle",
                      note: "用户头像（assets 桶），只查看。",
                      files: store.avatarFiles, deletable: false),
-            Category(title: "其他", icon: "folder",
-                     note: "不属于以上分类的文件，可预览、可删除，删前请确认。",
-                     files: other, deletable: true),
         ]
     }
     private func matches(_ f: DriveFile, _ cat: Category) -> Bool {
@@ -822,6 +829,7 @@ struct DriveView: View {
             || f.name.localizedCaseInsensitiveContains(query)
             || cat.title.localizedCaseInsensitiveContains(query)
             || displayName(f, cat).localizedCaseInsensitiveContains(query)
+            || (isLegacyPath(f, cat) && "旧路径".localizedCaseInsensitiveContains(query))
     }
     private func sizeText(_ bytes: Int64) -> String {
         bytes > 0 ? ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) : "大小未知"
@@ -835,13 +843,15 @@ struct DriveView: View {
         guard isHash else { return base }
         let kind = cat.title.hasPrefix("学习媒体") ? "学习媒体文件"
             : cat.title.hasPrefix("学习同步") ? "学习同步文件"
+            : cat.title.hasPrefix("旧路径") ? "旧路径文件"
             : cat.title.hasPrefix("头像") ? "用户头像" : "文件"
         return ext.isEmpty ? kind : "\(kind)（\(ext.uppercased())）"
     }
-    private func subText(_ f: DriveFile) -> String {
+    private func subText(_ f: DriveFile, _ cat: Category) -> String {
         let base = (f.name as NSString).lastPathComponent
         let stem = (base as NSString).deletingPathExtension
         var parts: [String] = []
+        if isLegacyPath(f, cat) { parts.append("旧路径") }
         let dir = (f.name as NSString).deletingLastPathComponent
         if !dir.isEmpty && dir != "." { parts.append(dir) }
         if stem.count >= 16 && stem.allSatisfy({ $0.isHexDigit }) {
@@ -867,7 +877,7 @@ struct DriveView: View {
                 } label: {
                     VStack(alignment: .leading, spacing: 1) {
                         Text(displayName(f, cat)).lineLimit(1)
-                        Text(subText(f)).font(.caption)
+                        Text(subText(f, cat)).font(.caption)
                             .foregroundStyle(.secondary).lineLimit(1)
                     }
                     .frame(minHeight: 44, alignment: .leading)
@@ -878,7 +888,7 @@ struct DriveView: View {
             } else {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(displayName(f, cat)).lineLimit(1)
-                    Text(subText(f)).font(.caption)
+                    Text(subText(f, cat)).font(.caption)
                         .foregroundStyle(.secondary).lineLimit(1)
                 }
                 .frame(minHeight: 44, alignment: .leading)
@@ -945,14 +955,18 @@ struct DriveView: View {
     var body: some View {
         let cats = allCategories
         let userCat = cats[0]
-        let systemCats = Array(cats.dropFirst())
+        let legacyCat = cats[1]
+        let systemCats = Array(cats.dropFirst(2))
         let systemCount = systemCats.reduce(0) { $0 + $1.files.count }
         let systemSize = systemCats.reduce(Int64(0)) { $0 + $1.files.reduce(Int64(0)) { $0 + $1.size } }
         let totalSize = cats.reduce(Int64(0)) { $0 + $1.files.reduce(Int64(0)) { $0 + $1.size } }
         NavigationStack {
             Form {
                 Section("汇总") {
-                    LabeledContent("网盘文件", value: "\(userCat.files.count) 个 · \(sizeText(userCat.files.reduce(Int64(0)) { $0 + $1.size }))")
+                    LabeledContent("网盘文件", value: "\(userCat.files.count + legacyCat.files.count) 个 · \(sizeText((userCat.files + legacyCat.files).reduce(Int64(0)) { $0 + $1.size }))")
+                    if !legacyCat.files.isEmpty {
+                        LabeledContent("其中旧路径", value: "\(legacyCat.files.count) 个")
+                    }
                     LabeledContent("总占用（含系统文件）", value: sizeText(totalSize))
                     if store.driveLoading, let cache = store.cacheText {
                         Text(cache).font(.caption).foregroundStyle(.secondary)
@@ -963,8 +977,9 @@ struct DriveView: View {
                     }
                 }
                 if query.isEmpty {
-                    // 默认只显示用户网盘文件，学习同步/媒体/头像收进系统文件
+                    // 默认显示用户网盘文件+旧路径文件，学习同步/媒体/头像收进系统文件
                     categorySection(userCat)
+                    if !legacyCat.files.isEmpty { categorySection(legacyCat) }
                     Section {
                         Button {
                             systemExpanded.toggle()
@@ -1183,6 +1198,7 @@ struct UserDetailView: View {
     }
     @State private var status = ""
     @State private var mediaExpanded = false
+    @State private var mediaLimit = 50  // v2.3.4：媒体分页，前 50 + 再显示 50
     @State private var savingPerms: Set<String> = []
     @State private var confirmDelete = false
     @Environment(\.dismiss) var dismiss
@@ -1241,11 +1257,14 @@ struct UserDetailView: View {
         return ext.isEmpty ? kind : "\(kind)（\(ext.uppercased())）"
     }
     @ViewBuilder private func userFileRow(_ f: DriveFile, kind: String, icon: String) -> some View {
+        // v2.3.4：旧路径（files/、anki/、根目录等）行内标注，不和新路径混着看不出
+        let legacy = f.name.hasPrefix("files/") || f.name.hasPrefix("anki/")
+            || (!f.name.contains("/files/") && !f.name.contains("/anki/"))
         HStack {
             Image(systemName: icon).foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 1) {
                 Text(chineseName(f, kind: kind)).lineLimit(1)
-                Text("\((f.name as NSString).deletingLastPathComponent) · \(sizeText(f.size))")
+                Text("\(legacy ? "旧路径 · " : "")\((f.name as NSString).deletingLastPathComponent) · \(sizeText(f.size))")
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             .frame(minHeight: 44, alignment: .leading)
@@ -1266,6 +1285,7 @@ struct UserDetailView: View {
                 if !files.ankiMedia.isEmpty {
                     Button {
                         mediaExpanded.toggle()
+                        if !mediaExpanded { mediaLimit = 50 }  // 收起重置分页
                     } label: {
                         HStack {
                             Text("学习媒体：共 \(files.ankiMedia.count) 个 · \(sizeText(files.ankiMedia.reduce(Int64(0)) { $0 + $1.size }))")
@@ -1276,12 +1296,13 @@ struct UserDetailView: View {
                     }
                     .foregroundStyle(.primary)
                     if mediaExpanded {
-                        ForEach(Array(files.ankiMedia.prefix(50))) { f in
+                        ForEach(Array(files.ankiMedia.prefix(mediaLimit))) { f in
                             userFileRow(f, kind: "学习媒体文件", icon: "photo.on.rectangle")
                         }
-                        if files.ankiMedia.count > 50 {
-                            Text("只显示前 50 个，共 \(files.ankiMedia.count) 个")
-                                .font(.caption).foregroundStyle(.secondary)
+                        if files.ankiMedia.count > mediaLimit {
+                            Button("再显示 50 个（已显示 \(min(mediaLimit, files.ankiMedia.count))/\(files.ankiMedia.count)）") {
+                                mediaLimit += 50
+                            }
                         }
                     }
                 }
@@ -1292,7 +1313,7 @@ struct UserDetailView: View {
                 Text(store.driveLoading ? "文件列表加载中…" : "文件列表还没加载")
                     .foregroundStyle(.secondary)
             } else if files.drive.isEmpty {
-                Text("没匹配到他的网盘文件（<uid>/files/ 下没有，或后端没返回 uid 且路径里没有账号名）。")
+                Text("没匹配到他的网盘文件（<uid>/files/ 或旧路径 files/ 下没有，或后端没返回 uid 且路径里没有账号名）。")
                     .font(.caption).foregroundStyle(.secondary)
             } else {
                 ForEach(files.drive) { f in userFileRow(f, kind: "文件", icon: "doc") }
@@ -1350,7 +1371,7 @@ struct AuditLogView: View {
     }
     private func reload() async {
         if let loaded = await store.loadAudit() { rows = loaded; loadFailed = false }
-        else { loadFailed = true }
+        else if rows.isEmpty { loadFailed = true }  // v2.3.4：已有数据时重复加载失败不误报、不清空
     }
 }
 struct ScheduleView: View {
@@ -1443,7 +1464,7 @@ struct TrashView: View {
     private func reload() async {
         loading = true
         if let loaded = await store.loadTrash() { files = loaded; loadFailed = false }
-        else { loadFailed = true }
+        else if files.isEmpty { loadFailed = true }  // 已有数据时重复加载失败不误报、不清空
         loading = false
     }
 }

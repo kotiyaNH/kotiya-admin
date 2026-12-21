@@ -190,6 +190,47 @@ final class AdminStore: ObservableObject {
         cacheSavedAt = nil
     }
 
+    /// v2.3.4：清内存数据（换号/被踢/退出共用），防上一账号数据串号显示。
+    private func clearInMemoryData() {
+        messages = []; messageTotal = 0; announcement = ""
+        gateEnabled = true; gateLoadedValue = nil
+        driveFiles = []; ankiFiles = []; avatarFiles = []
+        pageVersion = "—"; allUsers = []
+        usersError = nil; messagesError = nil; announcementError = nil
+        driveError = nil; settingsError = nil
+        messagesLoading = false; messagesLoaded = false
+        announcementLoading = false; announcementLoaded = false
+        driveLoading = false; driveLoaded = false
+        usersLoading = false; usersLoaded = false
+        gateLoaded = false
+    }
+
+    /// v2.3.4：会话被服务端踢掉（401 且刷新被明确拒绝）时，持久缓存+内存一起清，
+    /// 不留上一账号留言/用户/文件名在登录页背后、也不在下次冷启动闪现。
+    private func expireSession(message: String) {
+        sessionSeq += 1
+        messageLoadSeq += 1; driveLoadSeq += 1
+        announcementLoadSeq += 1; usersLoadSeq += 1
+        refreshTask?.cancel(); refreshTask = nil
+        cancelRefreshAll()
+        token = nil; sessionValidated = false
+        validatingSession = false; sessionValidationError = nil
+        clearCache(); clearInMemoryData()
+        Keychain.delete("adminToken"); Keychain.delete("adminRefresh")
+        UserDefaults.standard.removeObject(forKey: "adminToken")
+        UserDefaults.standard.removeObject(forKey: "adminRefresh")
+        errorText = message
+    }
+
+    /// v2.3.4：Storage 接口自带 401 处理，刷新被服务端明确拒绝时同样踢出并清缓存；
+    /// 断网/500 刷新失败不踢（lastRefreshRejected 为 false）。返回是否已踢出。
+    @discardableResult
+    private func expireIfRefreshRejected() -> Bool {
+        guard lastRefreshRejected else { return false }
+        expireSession(message: "登录已过期，请重新登录。")
+        return true
+    }
+
     private func request(_ path: String, method: String = "GET",
                          body: [String: Any]? = nil,
                          auth: Bool = false, prefer: String? = nil, retried: Bool = false,
@@ -213,12 +254,9 @@ final class AdminStore: ObservableObject {
                     return try await request(path, method: method, body: body, auth: auth, prefer: prefer, retried: true)
                 }
                 // 刷新临时失败（断网/500）不销毁会话；只有刷新被服务端明确拒绝才清
+                // v2.3.4：被踢时持久缓存+内存一起清（expireSession），不只清 token
                 if lastRefreshRejected {
-                    token = nil; sessionValidated = false; sessionSeq += 1
-                    Keychain.delete("adminToken")
-                    Keychain.delete("adminRefresh")
-                    UserDefaults.standard.removeObject(forKey: "adminToken")
-                    errorText = "登录已过期，请重新登录。"
+                    expireSession(message: "登录已过期，请重新登录。")
                 } else {
                     errorText = "网络不稳，登录状态保留，下拉重试。"
                 }
@@ -253,8 +291,12 @@ final class AdminStore: ObservableObject {
         defer { busy = false }
         // 换号隔离：先作废旧会话，校验期间绝不用旧 refresh token
         sessionSeq += 1
+        messageLoadSeq += 1; driveLoadSeq += 1
+        announcementLoadSeq += 1; usersLoadSeq += 1
         refreshTask?.cancel(); refreshTask = nil
+        cancelRefreshAll()  // v2.3.4：旧会话刷新不吞新账号首次刷新
         clearCache()  // 换号不留上一账号缓存
+        clearInMemoryData()  // v2.3.4：换号清内存数据，防串号显示上一账号内容
         token = nil; sessionValidated = false
         Keychain.delete("adminToken"); Keychain.delete("adminRefresh")
         do {
@@ -267,9 +309,20 @@ final class AdminStore: ObservableObject {
             sessionValidated = false  // 校验管理员前不进后台界面
             do {
                 _ = try await request("/rest/v1/rpc/admin_list_users", method: "POST", body: [:], auth: true, allowRefresh: false)
+            } catch let e as URLError {
+                // v2.3.4：校验断网不误报「不是管理员」，区分网络错误与 403
+                token = nil; sessionValidated = false
+                errorText = e.code == .notConnectedToInternet
+                    ? "登录校验失败：没网，检查网络后重试（不是账号问题）。"
+                    : "登录校验失败：网络错误（\(e.code.rawValue)），稍后重试（不是账号问题）。"
+                return
             } catch {
                 token = nil; sessionValidated = false
-                errorText = "这个账号不是管理员，不能进管理后台。"
+                let code = (error as NSError).code
+                errorText = code == 403 ? "这个账号不是管理员，不能进管理后台。"
+                    : code == 401 ? "登录校验失败：登录状态被服务端拒绝，请重新登录。"
+                    : (500...599).contains(code) ? "登录校验失败：服务器错误（\(code)），稍后重试（不是账号问题）。"
+                    : "登录校验失败（\(code)），稍后重试。"
                 return
             }
             sessionValidated = true
@@ -333,16 +386,12 @@ final class AdminStore: ObservableObject {
         messageLoadSeq += 1; driveLoadSeq += 1
         announcementLoadSeq += 1; usersLoadSeq += 1
         refreshTask?.cancel(); refreshTask = nil
+        cancelRefreshAll()  // v2.3.4：登出立刻登入，旧刷新不吞首次刷新
         token = nil; sessionValidated = false
         validatingSession = false; sessionValidationError = nil
         clearCache()  // 缓存含留言/用户/文件名，退出即删不残留
-        messages = []; messageTotal = 0; allUsers = []; announcement = ""
-        driveFiles = []; ankiFiles = []; avatarFiles = []
-        errorText = nil; usersError = nil
-        messagesError = nil; announcementError = nil; driveError = nil; settingsError = nil
-        messagesLoaded = false; announcementLoaded = false
-        driveLoaded = false; usersLoaded = false; gateLoaded = false
-        gateLoadedValue = nil
+        clearInMemoryData()
+        errorText = nil
         Keychain.delete("adminToken")
         Keychain.delete("adminRefresh")
         // 普通账号自动登录与待跳转状态一并清，预览数据不残留
@@ -447,21 +496,36 @@ final class AdminStore: ObservableObject {
     }
     private var refreshAllTask: Task<Void, Never>?
     private var refreshAllGeneration = 0
+    private var refreshAllSessionSeq: Int?  // 在途刷新属于哪个会话代次
+    /// 作废在途 refreshAll（登出/换号/被踢）：代次+1 防旧任务完成时误清新任务引用。
+    private func cancelRefreshAll() {
+        refreshAllGeneration += 1
+        refreshAllTask?.cancel(); refreshAllTask = nil
+        refreshAllSessionSeq = nil
+    }
     /// v2.3.3：合并并发调用而不是直接丢弃——旧版去重 return + 视图 .task
     /// 随页面切换被取消，首次加载被误杀，进页没东西要手动下拉。
     /// 现在跑在独立 Task 里（不随视图取消），后来者等同一次完成。
+    /// v2.3.4：只合并同一会话代次的刷新；登出立刻登入时旧会话在途刷新
+    /// 不再吞掉新账号首次刷新——取消旧的、立刻跑新的。
     func refreshAll() async {
-        if let t = refreshAllTask { await t.value; return }
+        let sSeq = sessionSeq
+        if let t = refreshAllTask, refreshAllSessionSeq == sSeq { await t.value; return }
+        refreshAllTask?.cancel()  // 旧会话残留刷新，作废不等待
         refreshAllGeneration += 1
         let gen = refreshAllGeneration
-        let t = Task { await self.performRefreshAll() }
+        let t = Task { await self.performRefreshAll(sessionSeq: sSeq) }
         refreshAllTask = t
+        refreshAllSessionSeq = sSeq
         await t.value
-        if refreshAllGeneration == gen { refreshAllTask = nil }
+        if refreshAllGeneration == gen { refreshAllTask = nil; refreshAllSessionSeq = nil }
     }
-    private func performRefreshAll() async {
+    private func performRefreshAll(sessionSeq sSeq: Int) async {
+        guard sSeq == sessionSeq else { return }
         await refreshNotifyStatus()
+        guard sSeq == sessionSeq else { return }
         if let token, Self.tokenExpiredOrNear(token) { _ = await refreshSession() }
+        guard sSeq == sessionSeq else { return }
         await withTaskGroup(of: Void.self) { group in
             group.addTask { await self.loadMessages() }
             group.addTask { await self.loadAnnouncement() }
@@ -469,6 +533,8 @@ final class AdminStore: ObservableObject {
             group.addTask { await self.loadGate() }
             group.addTask { await self.loadAllUsers() }
         }
+        // 旧会话刷新晚完成不把空/旧数据写回新账号缓存
+        guard sSeq == sessionSeq else { return }
         saveCache()
     }
 
@@ -481,8 +547,9 @@ final class AdminStore: ObservableObject {
         do {
             let all = try await listStorageRecursive(bucket: "drive", prefix: "")
             guard seq == driveLoadSeq, sSeq == sessionSeq else { return }
+            // v2.3.4：旧路径 avatars/（drive 桶）不再过滤藏没，进网盘页「旧路径」区显示
             driveFiles = all.filter {
-                !$0.name.hasPrefix("trash/") && !$0.name.hasPrefix("avatars/")
+                !$0.name.hasPrefix("trash/")
                     && !$0.name.hasPrefix("anki/") && !$0.name.contains("/anki/")
                     && ($0.name as NSString).lastPathComponent != ".emptyFolderPlaceholder"
             }
@@ -490,13 +557,15 @@ final class AdminStore: ObservableObject {
             driveLoaded = true; driveError = nil; saveCache()
         } catch {
             guard seq == driveLoadSeq, sSeq == sessionSeq else { return }
-            driveError = "网盘列表加载失败，下拉重试。"
+            // v2.3.4：已有数据时重复加载失败不误报、不清空，保留旧列表
+            if !driveLoaded { driveError = "网盘列表加载失败，下拉重试。" }
         }
         do {
             let avatars = try await listStorageRecursive(bucket: "assets", prefix: "avatars/")
             if seq == driveLoadSeq, sSeq == sessionSeq { avatarFiles = avatars }
         } catch {
-            if seq == driveLoadSeq, sSeq == sessionSeq, driveError == nil {
+            // 已有头像数据时重复加载失败不误报；从没加载到才提示
+            if seq == driveLoadSeq, sSeq == sessionSeq, driveError == nil, avatarFiles.isEmpty {
                 driveError = "头像列表加载失败，下拉重试。"
             }
         }
@@ -529,6 +598,7 @@ final class AdminStore: ObservableObject {
             }
             guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if code == 401 { expireIfRefreshRejected() }  // v2.3.4：被踢清缓存+内存
                 throw NSError(domain: "KotiyaAdmin", code: code,
                               userInfo: [NSLocalizedDescriptionKey: "HTTP \(code)"])
             }
@@ -573,7 +643,8 @@ final class AdminStore: ObservableObject {
             gateLoadedValue = gateEnabled
             gateLoaded = true; settingsError = nil
         } catch {
-            if sSeq == sessionSeq { settingsError = "开屏开关状态加载失败，先重试再拨。" }
+            // 已有开屏状态时重复加载失败不误报，保留已加载值
+            if sSeq == sessionSeq, !gateLoaded { settingsError = "开屏开关状态加载失败，先重试再拨。" }
         }
     }
     private var gateSaving = false
@@ -620,6 +691,7 @@ final class AdminStore: ObservableObject {
             }
             guard let http = resp as? HTTPURLResponse,
                   (200..<300).contains(http.statusCode) else {
+                if (resp as? HTTPURLResponse)?.statusCode == 401, expireIfRefreshRejected() { return false }
                 driveError = "文件删除失败，登录可能过期。"
                 return false
             }
@@ -652,7 +724,8 @@ final class AdminStore: ObservableObject {
             await refreshNotifyStatus()
             notifyNewMessages()
         } catch {
-            if seq == messageLoadSeq, sSeq == sessionSeq {
+            // v2.3.4：已有留言时重复加载失败不误报、不清空
+            if seq == messageLoadSeq, sSeq == sessionSeq, !messagesLoaded {
                 messagesError = "留言加载失败，下拉重试。"
             }
         }
@@ -701,7 +774,8 @@ final class AdminStore: ObservableObject {
             announcement = rows.first?.value ?? ""
             announcementLoaded = true; announcementError = nil; saveCache()
         } catch {
-            if seq == announcementLoadSeq, sSeq == sessionSeq {
+            // 已加载成功过则重复失败不误报；从没成功仍提示（防覆盖发布）
+            if seq == announcementLoadSeq, sSeq == sessionSeq, !announcementLoaded {
                 announcementError = "公告加载失败，先下拉刷新，加载成功前不能发布。"
             }
         }
@@ -748,7 +822,8 @@ extension AdminStore {
                     // 后台刷新发现已被降权：踢回登录，不留假后台
                     logout()
                     errorText = "账号已被降权或登录失效，请重新登录。"
-                } else {
+                } else if !usersLoaded {
+                    // 已有用户数据时重复加载失败不误报、不清空
                     usersError = "全部用户加载失败，下拉重试。"
                 }
             }
@@ -788,7 +863,7 @@ extension AdminStore {
         do {
             let data = try await request("/rest/v1/admin_audit_log?select=*&order=created_at.desc&limit=100", auth: true)
             return try JSONDecoder().decode([AuditEntry].self, from: data)
-        } catch { settingsError = "操作日志加载失败，下拉重试。"; return nil }
+        } catch { return nil }  // 失败由日志页自己显示，不往设置页留过期错误
     }
     func scheduleAnnouncement(text: String, at date: Date) async -> Bool {
         let iso = ISO8601DateFormatter().string(from: date)
@@ -921,6 +996,7 @@ extension AdminStore {
         guard (200..<300).contains(code),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let signed = obj["signedURL"] as? String else {
+            if code == 401, expireIfRefreshRejected() { return nil }
             driveError = code == 401 ? "预览打不开：登录已过期。"
                 : code == 403 ? "预览打不开：没有权限。"
                 : code == 404 ? "预览打不开：文件不存在，可能已被删。"
@@ -932,7 +1008,7 @@ extension AdminStore {
     }
     func loadTrash() async -> [DriveFile]? {
         do { return try await listStorageRecursive(bucket: "drive", prefix: "trash/") }
-        catch { settingsError = "回收站加载失败，下拉重试。"; return nil }
+        catch { return nil }  // 失败由回收站页自己显示
     }
     /// 清空后重列校验，返回剩余文件（nil = 校验本身失败）；不假成功。
     func clearTrash() async -> [DriveFile]? {
