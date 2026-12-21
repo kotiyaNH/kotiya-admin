@@ -1871,7 +1871,6 @@ fun AnnouncementScreen(
                 darkTheme = darkTheme,
             )
             }
-            }
         }
     }
 
@@ -4149,6 +4148,7 @@ fun DriveScreen(
                     }
                 }
             }
+        }
         }
     }
 
