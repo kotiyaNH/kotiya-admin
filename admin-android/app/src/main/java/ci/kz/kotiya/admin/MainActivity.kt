@@ -333,8 +333,8 @@ fun KotiyaAdminApp(
     var serverAudit by remember { mutableStateOf<List<ServerAuditEntry>?>(null) }
     var serverAuditError by remember { mutableStateOf<String?>(null) }
     var scheduledList by remember { mutableStateOf<List<ScheduledAnnouncement>>(emptyList()) }
-    val scheduledText get() = scheduledList.firstOrNull()?.text ?: ""
-    val scheduledAt get() = scheduledList.firstOrNull()?.publishAtMillis ?: 0L
+    val scheduledText = scheduledList.firstOrNull()?.text ?: ""
+    val scheduledAt = scheduledList.firstOrNull()?.publishAtMillis ?: 0L
     // 无界面 busy 的在途标志：启动协程前同步置位、finally 复位，防竞态重复请求
     var messagesInFlight by remember { mutableStateOf(false) }
     var siteStatusInFlight by remember { mutableStateOf(false) }
