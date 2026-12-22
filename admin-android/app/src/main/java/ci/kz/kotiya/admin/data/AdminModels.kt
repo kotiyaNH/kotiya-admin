@@ -11,6 +11,13 @@ import java.util.TimeZone
 private fun JSONObject.optStringOrEmpty(key: String, fallback: String = ""): String =
     if (isNull(key)) fallback else optString(key, fallback)
 
+data class ScheduledAnnouncement(
+    val id: Long,
+    val text: String,
+    val publishAtMillis: Long,
+    val status: String = "pending",
+)
+
 data class GuestMessage(
     val id: Int,
     val name: String,
@@ -148,8 +155,24 @@ enum class DriveCategory(val label: String, val note: String, val foldedByDefaul
 }
 
 /**
+ * 服务端审计日志一条（admin_audit_log，只读展示，与 iOS/网页对齐）。
+ * 字段与 iOS AuditEntry 一致；缺字段容错为空串，不整表失败。
+ */
+data class ServerAuditEntry(
+    val id: Int,
+    val createdAt: String,
+    val actor: String,
+    val action: String,
+    val target: String,
+    val detail: String,
+) {
+    val formattedTime: String
+        get() = formatIsoTime(createdAt)
+}
+
+/**
  * 本地操作日志一条：只存本机（权限/删除/公告等管理操作），不上传服务端。
- * 服务端没有审计表，这份日志换机/清数据就没了，界面上明说。
+ * 服务端审计见 ServerAuditEntry；这份本机日志换机/清数据就没了，界面上明说。
  */
 data class OperationLogEntry(
     val timeMillis: Long,
@@ -248,6 +271,25 @@ object AdminDataParser {
                         name = obj.optStringOrEmpty("name", ""),
                         text = obj.optStringOrEmpty("text", ""),
                         createdAt = obj.optStringOrEmpty("created_at", ""),
+                    ),
+                )
+            }
+        }
+    }
+
+    fun parseServerAudit(json: String): List<ServerAuditEntry> {
+        val array = JSONArray(json)
+        return buildList {
+            for (index in 0 until array.length()) {
+                val obj = array.optJSONObject(index) ?: continue
+                add(
+                    ServerAuditEntry(
+                        id = obj.optInt("id"),
+                        createdAt = obj.optStringOrEmpty("created_at", ""),
+                        actor = obj.optStringOrEmpty("actor", ""),
+                        action = obj.optStringOrEmpty("action", ""),
+                        target = obj.optStringOrEmpty("target", ""),
+                        detail = obj.optStringOrEmpty("detail", ""),
                     ),
                 )
             }

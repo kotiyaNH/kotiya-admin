@@ -12,6 +12,15 @@ struct DriveFile: Identifiable, Codable, Equatable {
     struct Metadata: Codable, Equatable { let size: Int64?; let mimetype: String? }
     var size: Int64 { metadata?.size ?? 0 }
     var id: String { name }
+    /// 受保护文件（与安卓/网页对齐）：学习同步包、头像、gate 视频只看不删，
+    /// 新旧路径都算；回收站 trash/ 不受保护，可真删清理。
+    var isTrash: Bool { name.hasPrefix("trash/") || name.contains("/trash/") }
+    var isProtected: Bool {
+        name.hasPrefix("anki/") || name.hasPrefix("avatars/")
+            || name.contains("/anki/") || name.contains("/avatars/")
+            || ["gate.mp4", "gate-v2.mp4", "gate-v3.mp4"]
+                .contains((name as NSString).lastPathComponent)
+    }
     enum CodingKeys: String, CodingKey { case name; case fileId = "id"; case metadata }
 }
 
@@ -674,35 +683,66 @@ final class AdminStore: ObservableObject {
         }
     }
 
+    /// 删除网盘文件（与安卓/网页对齐）：普通文件先移进回收站
+    /// trash/<时间戳>__<原路径>，真删只在回收站清理时发生；
+    /// 受保护文件（gate/anki/avatars）直接拦截，只看不删。
     @discardableResult
     func deleteDriveFile(_ f: DriveFile) async -> Bool {
+        if f.isProtected && !f.isTrash {
+            driveError = "受保护文件不能删除（学习同步包/头像/gate 视频只看不删）。"
+            return false
+        }
         do {
-            var req = URLRequest(url: URL(string: base + "/storage/v1/object/drive")!)
-            req.timeoutInterval = 18
-            req.httpMethod = "DELETE"
-            req.setValue(anonKey, forHTTPHeaderField: "apikey")
-            req.setValue("Bearer " + (token ?? anonKey), forHTTPHeaderField: "Authorization")
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try JSONSerialization.data(withJSONObject: ["prefixes": [f.name]])
-            var (_, resp) = try await URLSession.shared.data(for: req)
-            if (resp as? HTTPURLResponse)?.statusCode == 401, await refreshSession() {
-                req.setValue("Bearer " + (token ?? anonKey), forHTTPHeaderField: "Authorization")
-                (_, resp) = try await URLSession.shared.data(for: req)
+            let ok: Bool
+            if f.isTrash {
+                ok = try await storageRequest(
+                    path: "/storage/v1/object/drive", method: "DELETE",
+                    body: ["prefixes": [f.name]])
+            } else {
+                let stamp = Int64(Date().timeIntervalSince1970 * 1000)
+                let destination = "trash/\(stamp)__"
+                    + f.name.replacingOccurrences(of: "/", with: "__")
+                ok = try await storageRequest(
+                    path: "/storage/v1/object/move", method: "POST",
+                    body: ["bucketId": "drive", "sourceKey": f.name,
+                           "destinationKey": destination])
             }
-            guard let http = resp as? HTTPURLResponse,
-                  (200..<300).contains(http.statusCode) else {
-                if (resp as? HTTPURLResponse)?.statusCode == 401, expireIfRefreshRejected() { return false }
-                driveError = "文件删除失败，登录可能过期。"
+            guard ok else {
+                driveError = f.isTrash ? "回收站清理失败，登录可能过期。"
+                    : "移到回收站失败，登录可能过期。"
                 return false
             }
             driveLoadSeq += 1  // 作废在途列表，防已删文件复活
             driveFiles.removeAll { $0.name == f.name }
             ankiFiles.removeAll { $0.name == f.name }
+            avatarFiles.removeAll { $0.name == f.name }
             return true
         } catch {
-            driveError = "文件删除失败。"
+            driveError = f.isTrash ? "回收站清理失败。" : "移到回收站失败。"
             return false
         }
+    }
+
+    /// Storage 接口统一请求：带 token，401 刷新后重试一次；
+    /// 刷新被明确拒绝时踢出会话。返回是否 2xx。
+    private func storageRequest(path: String, method: String,
+                                body: [String: Any]) async throws -> Bool {
+        guard let url = URL(string: base + path) else { return false }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 18
+        req.httpMethod = method
+        req.setValue(anonKey, forHTTPHeaderField: "apikey")
+        req.setValue("Bearer " + (token ?? anonKey), forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        var (_, resp) = try await URLSession.shared.data(for: req)
+        if (resp as? HTTPURLResponse)?.statusCode == 401, await refreshSession() {
+            req.setValue("Bearer " + (token ?? anonKey), forHTTPHeaderField: "Authorization")
+            (_, resp) = try await URLSession.shared.data(for: req)
+        }
+        if (resp as? HTTPURLResponse)?.statusCode == 401 { _ = expireIfRefreshRejected() }
+        guard let http = resp as? HTTPURLResponse else { return false }
+        return (200..<300).contains(http.statusCode)
     }
 
     func loadMessages() async {
@@ -854,6 +894,9 @@ extension AdminStore {
 }
 
 
+struct ScheduledAnnouncement: Identifiable, Decodable {
+    let id: Int; let text: String; let publish_at: String; let status: String?
+}
 struct AuditEntry: Identifiable, Decodable {
     let id: Int; let created_at: String; let actor: String; let action: String; let target: String; let detail: String
 }
@@ -865,10 +908,23 @@ extension AdminStore {
             return try JSONDecoder().decode([AuditEntry].self, from: data)
         } catch { return nil }  // 失败由日志页自己显示，不往设置页留过期错误
     }
+    // 定时公告服务端统一：三端只写 scheduled_announcements，pg_cron 到点发布。
     func scheduleAnnouncement(text: String, at date: Date) async -> Bool {
         let iso = ISO8601DateFormatter().string(from: date)
         return (try? await request("/rest/v1/scheduled_announcements", method: "POST",
-            body: ["text": text, "publish_at": iso], auth: true)) != nil
+            body: ["text": text, "publish_at": iso, "status": "pending"], auth: true)) != nil
+    }
+    func loadScheduledAnnouncements() async -> [ScheduledAnnouncement]? {
+        do {
+            let data = try await request(
+                "/rest/v1/scheduled_announcements?select=id,text,publish_at,status&status=eq.pending&order=publish_at.asc&limit=50",
+                auth: true)
+            return try JSONDecoder().decode([ScheduledAnnouncement].self, from: data)
+        } catch { return nil }
+    }
+    func cancelScheduledAnnouncement(id: Int) async -> Bool {
+        (try? await request("/rest/v1/scheduled_announcements?id=eq.\(id)&status=eq.pending",
+            method: "PATCH", body: ["status": "cancelled"], auth: true)) != nil
     }
     /// 返回没删掉的 id（界面保留选中并报错，不假装全删）。
     func deleteMessages(ids: [Int]) async -> [Int] {

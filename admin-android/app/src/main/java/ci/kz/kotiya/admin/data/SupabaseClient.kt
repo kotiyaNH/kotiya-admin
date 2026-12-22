@@ -787,6 +787,24 @@ class SupabaseClient(private val prefs: AdminPrefs) {
         }
     }
 
+    /** 服务端审计日志（只读，与 iOS/网页同一张 admin_audit_log）。 */
+    suspend fun fetchServerAudit(): ApiResult<List<ServerAuditEntry>> {
+        val (code, out) = request(
+            path = "/rest/v1/admin_audit_log?select=*&order=created_at.desc&limit=100",
+            method = "GET",
+            useAuth = true,
+        )
+        return when {
+            code == 401 -> ApiResult.Unauthorized
+            code in 200..299 -> runCatchingRethrowCancellation {
+                ApiResult.Success(AdminDataParser.parseServerAudit(out))
+            }.getOrElse {
+                ApiResult.Error("审计日志解析失败", code)
+            }
+            else -> ApiResult.Error("审计日志加载失败（$code）", code)
+        }
+    }
+
     suspend fun deleteMessage(id: Int): ApiResult<Unit> {
         // return=representation 核对实际删除行数：RLS 过滤掉目标行时
         // PostgREST 可能仍回 204 空结果，只看状态码会假报删除成功
@@ -1358,6 +1376,64 @@ class SupabaseClient(private val prefs: AdminPrefs) {
             ApiResult.Error(e.message ?: "页面版本读取失败")
         } finally {
             connection?.disconnect()
+        }
+    }
+
+    // ---- 定时公告（服务端统一）：三端只写 scheduled_announcements 表，
+    //      由 Supabase pg_cron 执行器到点发布（见 supabase/scheduled_announcements.sql）。
+    //      本地定时已废弃，旧本地定时由 MainActivity 迁移上表后清除。 ----
+    suspend fun listScheduledAnnouncements(): ApiResult<List<ScheduledAnnouncement>> {
+        val (code, out) = request(
+            path = "/rest/v1/scheduled_announcements?select=id,text,publish_at,status" +
+                "&status=eq.pending&order=publish_at.asc&limit=50",
+            method = "GET", useAuth = true,
+        )
+        return when {
+            code == 401 -> ApiResult.Unauthorized
+            code in 200..299 -> runCatchingRethrowCancellation {
+                val arr = org.json.JSONArray(out)
+                ApiResult.Success(List(arr.length()) { i ->
+                    val o = arr.getJSONObject(i)
+                    ScheduledAnnouncement(
+                        id = o.optLong("id"),
+                        text = o.optString("text"),
+                        publishAtMillis = java.time.Instant.parse(o.optString("publish_at")).toEpochMilli(),
+                        status = o.optString("status", "pending"),
+                    )
+                })
+            }.getOrElse { ApiResult.Error("定时公告解析失败", code) }
+            else -> ApiResult.Error("定时公告读取失败（$code）", code)
+        }
+    }
+
+    suspend fun createScheduledAnnouncement(rawText: String, atMillis: Long): ApiResult<Long> {
+        val payload = JSONObject()
+            .put("text", AdminDataParser.sanitizeAnnouncement(rawText))
+            .put("publish_at", java.time.Instant.ofEpochMilli(atMillis).toString())
+            .put("status", "pending")
+        val (code, out) = request(
+            path = "/rest/v1/scheduled_announcements", method = "POST",
+            body = payload, useAuth = true, prefer = "return=representation",
+        )
+        return when {
+            code == 401 -> ApiResult.Unauthorized
+            code in 200..299 -> ApiResult.Success(
+                runCatching { org.json.JSONArray(out).getJSONObject(0).optLong("id") }.getOrDefault(0L)
+            )
+            else -> ApiResult.Error("定时公告保存失败（$code）", code)
+        }
+    }
+
+    suspend fun cancelScheduledAnnouncement(id: Long): ApiResult<Unit> {
+        val (code, _) = request(
+            path = "/rest/v1/scheduled_announcements?id=eq.$id&status=eq.pending",
+            method = "PATCH", body = JSONObject().put("status", "cancelled"),
+            useAuth = true, prefer = "return=representation",
+        )
+        return when {
+            code == 401 -> ApiResult.Unauthorized
+            code in 200..299 -> ApiResult.Success(Unit)
+            else -> ApiResult.Error("取消定时失败（$code）", code)
         }
     }
 

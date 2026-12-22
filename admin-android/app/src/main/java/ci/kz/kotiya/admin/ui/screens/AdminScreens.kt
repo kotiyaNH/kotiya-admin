@@ -117,6 +117,7 @@ import ci.kz.kotiya.admin.data.DriveFile
 import ci.kz.kotiya.admin.data.formatBytes
 import ci.kz.kotiya.admin.data.GuestMessage
 import ci.kz.kotiya.admin.data.OperationLogEntry
+import ci.kz.kotiya.admin.data.ServerAuditEntry
 import ci.kz.kotiya.admin.data.PreviewKind
 import ci.kz.kotiya.admin.data.SiteAccount
 import ci.kz.kotiya.admin.data.ThemeMode
@@ -1677,7 +1678,7 @@ fun AnnouncementScreen(
                 Text(
                     "到时间自动把下面「定时内容」发成公告（留空则定时撤下）。" +
                         "已设定时内容会载入下面的框，只改时间不会覆盖内容。" +
-                        "本地定时：App 关闭期间不会发，重新打开时若已到时间会立即补发。",
+                        "服务端定时：App 关闭也会到点发布，可在三端查看/取消。",
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -2056,6 +2057,8 @@ fun SettingsScreen(
     notifyEnabled: Boolean = false,
     onToggleNotify: (Boolean) -> Unit = {},
     operationLogs: List<OperationLogEntry> = emptyList(),
+    serverAudit: List<ServerAuditEntry>? = null,
+    serverAuditError: String? = null,
     onClearOperationLog: () -> Unit = {},
     onExportMessages: () -> Unit = {},
     onExportUsers: () -> Unit = {},
@@ -2490,10 +2493,19 @@ fun SettingsScreen(
             }
 
             StaggerEntrance(8) {
-            PrivacyCard(backdrop = backdrop, darkTheme = darkTheme)
+            ServerAuditCard(
+                entries = serverAudit,
+                error = serverAuditError,
+                backdrop = backdrop,
+                darkTheme = darkTheme,
+            )
             }
 
             StaggerEntrance(9) {
+            PrivacyCard(backdrop = backdrop, darkTheme = darkTheme)
+            }
+
+            StaggerEntrance(10) {
             LiquidGlassButton(
                 onClick = onLogout,
                 backdrop = backdrop,
@@ -3070,7 +3082,7 @@ private fun ExportCard(
 
 /**
  * 本地操作日志：权限/删除/公告等管理操作只记在本机（最近 200 条），
- * 服务端没有审计记录，换机或清数据就没了。
+ * 换机或清数据就没了；服务端审计见 ServerAuditCard。
  */
 @Composable
 private fun OperationLogCard(
@@ -3180,7 +3192,7 @@ private fun OperationLogCard(
     if (pendingClear) {
         AnimatedAlertDialog(
             title = "清空操作日志？",
-            text = "本机记录的 ${entries.size} 条操作日志会被删掉，服务端没有备份。",
+            text = "本机记录的 ${entries.size} 条操作日志会被删掉（服务端审计日志不受影响）。",
             confirmText = "清空",
             confirmColor = MaterialTheme.colorScheme.error,
             onConfirm = {
@@ -3189,6 +3201,111 @@ private fun OperationLogCard(
             },
             onDismiss = { pendingClear = false },
         )
+    }
+}
+
+/**
+ * 服务端审计日志（admin_audit_log，只读，与 iOS/网页同一份）：
+ * 三端管理操作都记在这里，换机不清。加载失败明说，不假装为空。
+ */
+@Composable
+private fun ServerAuditCard(
+    entries: List<ServerAuditEntry>?,
+    error: String?,
+    backdrop: Backdrop,
+    darkTheme: Boolean,
+) {
+    var visibleCount by rememberSaveable { mutableStateOf(8) }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .animateContentSize(spring(dampingRatio = 0.85f, stiffness = 380f))
+            .liquidGlass(backdrop, darkTheme, shape = AdminCardShape)
+            .padding(AdminSpacing.CardPadding),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                Icons.Filled.History,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(20.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                "服务端审计日志",
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        Text(
+            "只读。网页/安卓/iOS 三端管理操作统一记在服务端（最近 100 条）。",
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        when {
+            entries == null && error != null -> Text(
+                "加载失败：$error，下拉刷新重试。",
+                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.error,
+            )
+            entries == null -> Text(
+                "加载中…",
+                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            entries.isEmpty() -> Text(
+                "服务端还没有审计记录。",
+                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            else -> {
+                entries.take(visibleCount).forEach { entry ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                entry.action.ifBlank { "操作" },
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            val sub = listOf(entry.actor, entry.target, entry.detail)
+                                .filter { it.isNotBlank() }.joinToString(" · ")
+                            if (sub.isNotBlank()) {
+                                Text(
+                                    sub,
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        Text(
+                            entry.formattedTime,
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                if (entries.size > visibleCount) {
+                    BounceTextButton(onClick = { visibleCount += 32 }) {
+                        Text(
+                            "展开更多（已显示 $visibleCount / ${entries.size} 条）",
+                            fontSize = 13.sp,
+                        )
+                    }
+                } else if (visibleCount > 8 && entries.size > 8) {
+                    BounceTextButton(onClick = { visibleCount = 8 }) {
+                        Text("收起", fontSize = 13.sp)
+                    }
+                }
+            }
+        }
     }
 }
 

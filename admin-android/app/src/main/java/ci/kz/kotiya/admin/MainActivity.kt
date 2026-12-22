@@ -95,6 +95,8 @@ import ci.kz.kotiya.admin.data.AdminTab
 import ci.kz.kotiya.admin.data.ApiResult
 import ci.kz.kotiya.admin.data.DriveFile
 import ci.kz.kotiya.admin.data.GuestMessage
+import ci.kz.kotiya.admin.data.ScheduledAnnouncement
+import ci.kz.kotiya.admin.data.ServerAuditEntry
 import ci.kz.kotiya.admin.data.SiteAccount
 import ci.kz.kotiya.admin.data.SupabaseClient
 import ci.kz.kotiya.admin.data.ThemeMode
@@ -324,12 +326,15 @@ fun KotiyaAdminApp(
     var loadingDrive by remember { mutableStateOf(false) }
     var gateEnabled by remember { mutableStateOf<Boolean?>(null) }
     var busyGate by remember { mutableStateOf(false) }
-    // 本地操作日志（只存本机）+ 公告定时（本地定时，App 关闭不发）
+    // 本地操作日志（只存本机）+ 公告定时（服务端 scheduled_announcements 表，
+    // pg_cron 到点发布，App 关闭也发；界面只展示最近一条 pending）
     var operationLogs by remember { mutableStateOf(prefs.loadOperationLog()) }
-    var scheduledText by remember { mutableStateOf(prefs.scheduledAnnouncementText) }
-    var scheduledAt by remember { mutableStateOf(prefs.scheduledAnnouncementAt) }
-    // 过期太久的定时只提示一次（按 scheduledAt 记），不自动补发
-    var scheduledOverduePromptedAt by remember { mutableStateOf(0L) }
+    // 服务端审计日志（admin_audit_log，只读；null=还没加载到，error 非空=加载失败）
+    var serverAudit by remember { mutableStateOf<List<ServerAuditEntry>?>(null) }
+    var serverAuditError by remember { mutableStateOf<String?>(null) }
+    var scheduledList by remember { mutableStateOf<List<ScheduledAnnouncement>>(emptyList()) }
+    val scheduledText get() = scheduledList.firstOrNull()?.text ?: ""
+    val scheduledAt get() = scheduledList.firstOrNull()?.publishAtMillis ?: 0L
     // 无界面 busy 的在途标志：启动协程前同步置位、finally 复位，防竞态重复请求
     var messagesInFlight by remember { mutableStateOf(false) }
     var siteStatusInFlight by remember { mutableStateOf(false) }
@@ -485,12 +490,12 @@ fun KotiyaAdminApp(
         prefs.clearSiteUser()
         siteUserName = ""
         siteUserPassword = ""
-        prefs.clearScheduledAnnouncement()
-        scheduledText = ""
-        scheduledAt = 0L
-        scheduledOverduePromptedAt = 0L
+        prefs.clearScheduledAnnouncement() // 只清旧本地残留，服务端定时不随退出取消
+        scheduledList = emptyList()
         prefs.clearOperationLog()
         operationLogs = emptyList()
+        serverAudit = null
+        serverAuditError = null
         prefs.lastSeenMessageId = 0
         setNotifyBaselineHeld(false)
         SiteStatusWidgetProvider.clearSnapshot(context)
@@ -858,6 +863,19 @@ fun KotiyaAdminApp(
         loadUsers()
         loadSiteStatus()
         loadGate()
+        loadScheduledAnnouncements()
+        loadServerAudit()
+    }
+
+    fun loadServerAudit() {
+        if (token == null || !unlocked) return
+        sessionScope.launch {
+            when (val res = client.fetchServerAudit()) {
+                is ApiResult.Success -> { serverAudit = res.data; serverAuditError = null }
+                ApiResult.Unauthorized -> handleUnauthorized()
+                is ApiResult.Error -> serverAuditError = res.message
+            }
+        }
     }
 
     /** 批量删留言：逐条删，成功的移除，失败的保留并汇总提示；结果记日志。 */
@@ -1031,20 +1049,6 @@ fun KotiyaAdminApp(
                 announcement = res.data
                 announcementKnown = true
                 announcementError = null
-                // 清定时须时间与内容都还是发布时那一份：发布在途期间
-                // 用户改了定时内容（时间没变）时，旧实现只比时间会把
-                // 新定时一并清掉。
-                if (fromSchedule && scheduledAt == scheduledAtMillis &&
-                    prefs.scheduledAnnouncementAt == scheduledAtMillis &&
-                    (scheduledTextSnapshot == null ||
-                        (scheduledText == scheduledTextSnapshot &&
-                            prefs.scheduledAnnouncementText == scheduledTextSnapshot))
-                ) {
-                    prefs.clearScheduledAnnouncement()
-                    scheduledText = ""
-                    scheduledAt = 0L
-                    scheduledOverduePromptedAt = 0L
-                }
                 snackbarMessage = when {
                     fromSchedule && res.data.isEmpty() -> "定时公告已撤下"
                     fromSchedule -> "定时公告已发布"
@@ -1103,31 +1107,64 @@ fun KotiyaAdminApp(
         }
     }
 
+    /** 拉服务端定时列表；旧本地定时（废弃机制）首次迁移上表后清除，避免双发。 */
+    fun loadScheduledAnnouncements() {
+        if (token == null || !unlocked) return
+        sessionScope.launch {
+            val legacyAt = prefs.scheduledAnnouncementAt
+            if (legacyAt > 0L) {
+                when (client.createScheduledAnnouncement(prefs.scheduledAnnouncementText, legacyAt)) {
+                    is ApiResult.Success -> {
+                        prefs.clearScheduledAnnouncement()
+                        recordLog("定时公告", "旧本地定时已迁移到服务端")
+                    }
+                    ApiResult.Unauthorized -> { handleUnauthorized(); return@launch }
+                    is ApiResult.Error -> Unit // 迁移失败保留本地，下次刷新重试，不双发（本地执行器已删）
+                }
+            }
+            when (val res = client.listScheduledAnnouncements()) {
+                is ApiResult.Success -> scheduledList = res.data
+                ApiResult.Unauthorized -> handleUnauthorized()
+                is ApiResult.Error -> snackbarMessage = res.message
+            }
+        }
+    }
+
     fun scheduleAnnouncement(draft: String, atMillis: Long) {
         if (atMillis <= System.currentTimeMillis()) {
             snackbarMessage = "定时时间已经过了，重新选一个"
             return
         }
         val clean = AdminDataParser.sanitizeAnnouncement(draft)
-        prefs.saveScheduledAnnouncement(clean, atMillis)
-        scheduledText = clean
-        scheduledAt = atMillis
-        scheduledOverduePromptedAt = 0L
-        val whenText = SimpleDateFormat("MM-dd HH:mm", Locale.CHINA).format(Date(atMillis))
-        snackbarMessage = "已设定 $whenText 发布（App 关闭期间不发）"
-        recordLog(
-            "定时公告",
-            "设定 $whenText " + if (clean.isEmpty()) "撤下公告" else "发布「$clean」",
-        )
+        sessionScope.launch {
+            // 界面单条语义：更新定时 = 取消旧 pending 再建新，服务端仍支持多条（网页/iOS 可建多条）
+            scheduledList.firstOrNull()?.let { client.cancelScheduledAnnouncement(it.id) }
+            when (val res = client.createScheduledAnnouncement(clean, atMillis)) {
+                is ApiResult.Success -> {
+                    val whenText = SimpleDateFormat("MM-dd HH:mm", Locale.CHINA).format(Date(atMillis))
+                    snackbarMessage = "已设定 $whenText 发布（服务端定时，App 关闭也发）"
+                    recordLog("定时公告", "设定 $whenText " + if (clean.isEmpty()) "撤下公告" else "发布「$clean」")
+                    loadScheduledAnnouncements()
+                }
+                ApiResult.Unauthorized -> handleUnauthorized()
+                is ApiResult.Error -> snackbarMessage = res.message
+            }
+        }
     }
 
     fun cancelScheduledAnnouncement() {
-        prefs.clearScheduledAnnouncement()
-        scheduledText = ""
-        scheduledAt = 0L
-        scheduledOverduePromptedAt = 0L
-        snackbarMessage = "定时公告已取消"
-        recordLog("定时公告", "取消定时")
+        val target = scheduledList.firstOrNull() ?: return
+        sessionScope.launch {
+            when (val res = client.cancelScheduledAnnouncement(target.id)) {
+                is ApiResult.Success -> {
+                    snackbarMessage = "定时公告已取消"
+                    recordLog("定时公告", "取消定时")
+                    loadScheduledAnnouncements()
+                }
+                ApiResult.Unauthorized -> handleUnauthorized()
+                is ApiResult.Error -> snackbarMessage = res.message
+            }
+        }
     }
 
     // 登录后先锁则不联网，解锁（unlocked 变 true）时再补刷新
@@ -1140,56 +1177,6 @@ fun KotiyaAdminApp(
             } else {
                 handleUnauthorized()
             }
-        }
-    }
-
-    // 公告定时（本地）：App 开着、已登录且已解锁时到点发布；关闭/锁定期间不发，
-    // 重新打开/解锁若已到点补发。发布成功才清定时，失败保留并 5 分钟后重试；
-    // 过期超过 24 小时不自动补发，只提示一次，留待手动确认或取消。每分钟检查。
-    // scheduledText 也进 key：只改定时内容不改时间时 effect 必须重启
-    // 重新捕获新内容，旧实现只盯 scheduledAt 会把旧内容发出去。
-    LaunchedEffect(token, scheduledAt, scheduledText, unlocked) {
-        if (token == null || scheduledAt <= 0L || !unlocked) return@LaunchedEffect
-        val targetAt = scheduledAt
-        val targetText = scheduledText
-        while (true) {
-            val remaining = targetAt - System.currentTimeMillis()
-            if (remaining > 0L) {
-                delay(minOf(remaining, 60_000L))
-                continue
-            }
-            val overdueMillis = -remaining
-            if (overdueMillis > 24L * 60L * 60L * 1000L) {
-                if (scheduledOverduePromptedAt != targetAt) {
-                    scheduledOverduePromptedAt = targetAt
-                    snackbarMessage =
-                        "定时公告已过期超过 24 小时，未自动发布，请到公告页确认后手动处理或取消定时"
-                    recordLog("定时公告", "已过期超过 24 小时，未自动发布", success = false)
-                }
-                break
-            }
-            if (busyAuthOrAnnouncement) {
-                delay(30_000L)
-                continue
-            }
-            busyAuthOrAnnouncement = true
-            val published = try {
-                publishAnnouncementCore(
-                    targetText,
-                    fromSchedule = true,
-                    scheduledAtMillis = targetAt,
-                    scheduledTextSnapshot = targetText,
-                )
-            } finally {
-                busyAuthOrAnnouncement = false
-            }
-            if (published) break
-            // 失败保留定时重试；期间已退出/改定时/取消则本轮结束，
-            // 新定时会由 scheduledAt 变化重启本 effect。
-            if (token == null || scheduledAt != targetAt ||
-                scheduledText != targetText
-            ) break
-            delay(5L * 60L * 1000L)
         }
     }
 
@@ -1976,6 +1963,8 @@ fun KotiyaAdminApp(
                                     notifyEnabled = notifyEnabled,
                                     onToggleNotify = { onToggleNotify(it) },
                                     operationLogs = operationLogs,
+                                    serverAudit = serverAudit,
+                                    serverAuditError = serverAuditError,
                                     onClearOperationLog = {
                                         prefs.clearOperationLog()
                                         operationLogs = emptyList()

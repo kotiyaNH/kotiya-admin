@@ -557,7 +557,7 @@ struct SettingsView: View {
                     Button("退出登录", role: .destructive) { store.logout() }
                 }
                 Section {
-                    Text("kotiya 管理后台 v2.3.4 · 原生 SwiftUI · iPad 双栏")
+                    Text("kotiya 管理后台 v2.8.16 · 原生 SwiftUI · iPad 双栏")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -895,7 +895,11 @@ struct DriveView: View {
             }
             Spacer()
             if previewingName == f.name { ProgressView() }
-            if cat.deletable {
+            if f.isProtected && !f.isTrash {
+                Label("受保护", systemImage: "lock.fill")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .accessibilityLabel("受保护，只看不删")
+            } else if cat.deletable {
                 Button(role: .destructive) { pendingDelete = f } label: {
                     Image(systemName: "trash")
                         .frame(width: 44, height: 44)
@@ -1016,10 +1020,10 @@ struct DriveView: View {
             .task { if !store.driveLoaded { await store.loadDrive() } }
             .sheet(item: $previewURL) { item in SafariSheet(url: item.url).ignoresSafeArea() }
             .refreshable { await store.loadDrive() }
-            .confirmationDialog("删掉这个文件？", isPresented: Binding(
+            .confirmationDialog("把这个文件移到回收站？", isPresented: Binding(
                 get: { pendingDelete != nil },
                 set: { if !$0 { pendingDelete = nil } }), titleVisibility: .visible) {
-                Button("删除", role: .destructive) {
+                Button("移到回收站", role: .destructive) {
                     if let f = pendingDelete { Task { await store.deleteDriveFile(f) } }
                     pendingDelete = nil
                 }
@@ -1378,6 +1382,7 @@ struct ScheduleView: View {
     @EnvironmentObject var store: AdminStore
     @State private var text = ""; @State private var date = Date().addingTimeInterval(3600); @State private var status = ""
     @State private var submitting = false
+    @State private var pending: [ScheduledAnnouncement] = []
     var body: some View {
         Form {
             TextField("公告内容", text: $text, axis: .vertical)
@@ -1389,14 +1394,36 @@ struct ScheduleView: View {
                 else {
                     submitting = true
                     Task {
-                        status = await store.scheduleAnnouncement(text: trimmed, at: date) ? "已安排" : "失败"
+                        status = await store.scheduleAnnouncement(text: trimmed, at: date) ? "已安排（服务端定时）" : "失败"
+                        if let rows = await store.loadScheduledAnnouncements() { pending = rows }
                         submitting = false
                     }
                 }
             }
             .disabled(submitting)
             if !status.isEmpty { Text(status).font(.caption) }
+            if !pending.isEmpty {
+                Section("待发布（可取消）") {
+                    ForEach(pending) { row in
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text(row.text.isEmpty ? "撤下公告" : row.text)
+                                Text(row.publish_at).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("取消", role: .destructive) {
+                                Task {
+                                    if await store.cancelScheduledAnnouncement(id: row.id) {
+                                        pending.removeAll { $0.id == row.id }
+                                    } else { status = "取消失败" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
+        .task { if let rows = await store.loadScheduledAnnouncements() { pending = rows } }
         .frame(maxWidth: 900).frame(maxWidth: .infinity)
         .navigationTitle("公告定时")
     }
