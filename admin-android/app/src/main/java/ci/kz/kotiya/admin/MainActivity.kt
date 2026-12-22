@@ -853,20 +853,6 @@ fun KotiyaAdminApp(
         }
     }
 
-    fun refreshAll() {
-        // 锁定时不联网：解锁后 LaunchedEffect(token, unlocked) 会补一次刷新
-        if (token == null || !unlocked) return
-        syncNotifyPermissionState()
-        loadMessages()
-        loadAnnouncement()
-        loadDrive()
-        loadUsers()
-        loadSiteStatus()
-        loadGate()
-        loadScheduledAnnouncements()
-        loadServerAudit()
-    }
-
     fun loadServerAudit() {
         if (token == null || !unlocked) return
         sessionScope.launch {
@@ -1128,6 +1114,20 @@ fun KotiyaAdminApp(
                 is ApiResult.Error -> snackbarMessage = res.message
             }
         }
+    }
+
+    fun refreshAll() {
+        // 锁定时不联网：解锁后 LaunchedEffect(token, unlocked) 会补一次刷新
+        if (token == null || !unlocked) return
+        syncNotifyPermissionState()
+        loadMessages()
+        loadAnnouncement()
+        loadDrive()
+        loadUsers()
+        loadSiteStatus()
+        loadGate()
+        loadScheduledAnnouncements()
+        loadServerAudit()
     }
 
     fun scheduleAnnouncement(draft: String, atMillis: Long) {
