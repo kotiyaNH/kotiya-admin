@@ -604,8 +604,9 @@ fun WebPreviewDialog(
                                         request: WebResourceRequest,
                                         error: WebResourceError,
                                     ) {
+                                        val desc = error.description?.toString().orEmpty()
                                         if (request.isForMainFrame &&
-                                            error.errorCode != WebViewClient.ERROR_ABORTED
+                                            !desc.contains("ERR_ABORTED", ignoreCase = true)
                                         ) {
                                             loadError = "网页加载失败，检查网络后重试"
                                         }
