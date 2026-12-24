@@ -1,6 +1,15 @@
 name: Build unsigned IPA
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS runner label"
+        required: false
+        default: "macos-latest"
+        type: choice
+        options:
+          - macos-latest
+          - groundbox-macos-6vcpu
   push:
     branches: [main]
     paths:
@@ -13,7 +22,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: groundbox-macos-6vcpu
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
     steps:
       - uses: actions/checkout@v4
       - name: Select Xcode 26
