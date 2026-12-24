@@ -67,12 +67,13 @@ struct KotiyaWidgetView: View {
                 Text("留言数拉取失败")
                     .font(.caption).foregroundStyle(.gray)
             }
-            Text(entry.isPlaceholder ? "加载中…" : (entry.latest ?? "点开查看留言与网盘"))
+            Text(entry.isPlaceholder ? "加载中…" : (entry.latest ?? "查看留言"))
                 .font(.caption2).foregroundStyle(.gray)
                 .lineLimit(2)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         .containerBackground(Color(red: 0.14, green: 0.14, blue: 0.15), for: .widget)
+        .widgetURL(URL(string: "kotiya-admin://messages"))
     }
 }
 

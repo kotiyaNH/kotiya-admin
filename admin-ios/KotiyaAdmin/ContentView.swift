@@ -416,23 +416,29 @@ struct MessageCard: View {
 struct AnnouncementView: View {
     @EnvironmentObject var store: AdminStore
     @State private var published = false
+    @State private var confirmClear = false
+    private let maxLength = 200
     var body: some View {
+        let count = store.announcement.count
+        let over = count > maxLength
         NavigationStack {
             Form {
-                Section("首页公告横幅") {
-                    TextField("公告文字（留空 = 不显示）",
-                              text: $store.announcement, axis: .vertical)
-                        .lineLimit(2...4)
-                    Text("发布后，访客打开网站首页就能在顶部看到。")
-                        .font(.caption).foregroundStyle(.secondary)
+                Section("首页公告") {
+                    TextField("输入公告内容", text: $store.announcement, axis: .vertical)
+                        .lineLimit(2...5)
+                    HStack {
+                        Spacer()
+                        Text("\(count) / \(maxLength)")
+                            .font(.caption)
+                            .foregroundStyle(over ? Color.red : Color.secondary)
+                    }
                 }
                 if let err = store.announcementError {
                     Section { Text(err).foregroundStyle(.red) }
                 }
                 if !store.announcementLoaded {
                     Section {
-                        Text(store.announcementLoading ? "公告加载中，加载成功前不能发布。"
-                             : "公告还没加载成功，先下拉刷新再发布。")
+                        Text(store.announcementLoading ? "加载中…" : "下拉刷新后再发布")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
@@ -442,10 +448,15 @@ struct AnnouncementView: View {
                     } label: {
                         HStack {
                             Spacer()
-                            if store.busy { ProgressView() } else { Text("发布公告").bold() }
+                            if store.busy { ProgressView() } else { Text("发布").bold() }
                             Spacer()
                         }
                     }
+                    .disabled(store.busy || !store.announcementLoaded || over)
+                    Button("撤下", role: .destructive) {
+                        confirmClear = true
+                    }
+                    .frame(maxWidth: .infinity)
                     .disabled(store.busy || !store.announcementLoaded)
                 }
             }
@@ -455,7 +466,14 @@ struct AnnouncementView: View {
             .refreshable { await store.loadAnnouncement() }
             .alert("已发布", isPresented: $published) {
                 Button("好", role: .cancel) {}
-            } message: { Text("刷新网站首页就能看到。") }
+            }
+            .confirmationDialog("撤下当前公告？", isPresented: $confirmClear, titleVisibility: .visible) {
+                Button("撤下", role: .destructive) {
+                    store.announcement = ""
+                    Task { _ = await store.publishAnnouncement() }
+                }
+                Button("取消", role: .cancel) {}
+            }
         }
     }
 }
@@ -466,62 +484,43 @@ struct SettingsView: View {
     @State private var showPreview = false
     @AppStorage("faceIDLock") private var faceIDLock = false
     @AppStorage("siteAccountName") private var siteName = ""
-    @State private var sitePass = ""  // 密码存 Keychain，不进 UserDefaults
+    @State private var sitePass = ""
     @FocusState private var sitePassFocused: Bool
     @State private var sitePassStatus = ""
     @State private var csvURL: URL?
     @State private var showCSVShare = false
+    @State private var confirmLogout = false
     var body: some View {
         NavigationStack {
             Form {
                 Section("站点") {
-                    LabeledContent("网站", value: "kotiya.kz.ci")
-                    LabeledContent("留言总数", value: "\(store.messageTotal)")
+                    LabeledContent("域名", value: "kotiya.kz.ci")
+                    LabeledContent("留言", value: "\(store.messageTotal)")
                     Button {
                         showPreview = true
                     } label: {
-                        Label("在线预览网页", systemImage: "safari")
+                        Label("在线预览", systemImage: "safari")
                     }
                     Link(destination: URL(string: "https://kotiya.kz.ci")!) {
-                        Label("在浏览器打开", systemImage: "arrow.up.forward.app")
+                        Label("浏览器打开", systemImage: "arrow.up.forward.app")
                     }
                 }
-                // v2.3.0 双口径合并：与用户页同一数据源 allUsers，不再按文件名推导
-                Section("注册账号（\(store.allUsers.count)）") {
-                    if store.allUsers.isEmpty {
-                        Text(store.usersLoading && !store.usersLoaded ? "加载中…"
-                             : store.usersError != nil && !store.usersLoaded ? "加载失败，下拉重试"
-                             : "暂无注册账号")
-                            .foregroundStyle(.secondary)
-                    }
-                    ForEach(store.allUsers) { u in
-                        NavigationLink {
-                            UserDetailView(user: u)
-                        } label: {
-                            Label(u.name, systemImage: "person.crop.circle")
-                        }
-                    }
-                }
-                Section("更多功能") {
+                Section("更多") {
                     NavigationLink("操作日志") { AuditLogView() }
-                    NavigationLink("公告定时发布") { ScheduleView() }
+                    NavigationLink("定时公告") { ScheduleView() }
                     NavigationLink("回收站") { TrashView() }
                     NavigationLink("天气地图") { ScrollView { WeatherMapCard().padding(16) }.navigationTitle("天气地图") }
-                    Button("导出数据 CSV（最近 1000 条留言）") {
+                    Button("导出 CSV") {
                         csvURL = store.makeCSVFile()
                         showCSVShare = csvURL != nil
                     }
                 }
-                Section("隐私说明") {
-                    Text("网盘用于团队协作，不是个人存储；管理者可共享查看用户文件。使用即同意。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
                 Section("安全与通知") {
-                    Toggle("面容锁（默认关，开了才每次验证）", isOn: $faceIDLock)
+                    Toggle("面容锁", isOn: $faceIDLock)
                     LabeledContent("新留言通知", value: store.notifyStatus)
                     Button(store.notifyStatus == "已开启" ? "通知已开启"
-                           : store.notifyStatus.hasPrefix("已拒绝") ? "去系统设置开启通知"
-                           : "开启新留言通知") {
+                           : store.notifyStatus.hasPrefix("已拒绝") ? "前往系统设置"
+                           : "开启通知") {
                         if store.notifyStatus.hasPrefix("已拒绝"),
                            let url = URL(string: UIApplication.openSettingsURLString) {
                             UIApplication.shared.open(url)
@@ -530,36 +529,40 @@ struct SettingsView: View {
                     .disabled(store.notifyStatus == "已开启")
                 }
                 Section("开屏视频") {
-                    Toggle("开屏视频开关", isOn: $store.gateEnabled)
+                    Toggle("启用开屏视频", isOn: $store.gateEnabled)
                         .disabled(!store.gateLoaded)
                         .onChange(of: store.gateEnabled) { _, v in Task { await store.saveGate(v) } }
                     if !store.gateLoaded {
-                        Button("重新加载开屏状态") { Task { await store.loadGate() } }
+                        Button("重新加载") { Task { await store.loadGate() } }
                     }
                 }
                 if let err = store.settingsError {
                     Section { Text(err).foregroundStyle(.red).font(.caption) }
                 }
-                Section("普通账号自动登录") {
-                    TextField("网站账号名", text: $siteName).autocorrectionDisabled()
-                    SecureField("网站账号密码", text: $sitePass)
+                Section("预览账号") {
+                    TextField("账号名", text: $siteName).autocorrectionDisabled()
+                    SecureField("密码", text: $sitePass)
                         .focused($sitePassFocused)
                         .onSubmit { saveSitePass() }
                         .onChange(of: sitePassFocused) { _, focused in
-                            if !focused { saveSitePass() }  // 失焦才保存，不逐字覆盖
+                            if !focused { saveSitePass() }
                         }
-                    Text(sitePassStatus.isEmpty
-                         ? "密码存本机钥匙串，输入完点别处保存；打开在线预览时自动登录普通账号"
-                         : sitePassStatus).font(.caption).foregroundStyle(.secondary)
+                    if !sitePassStatus.isEmpty {
+                        Text(sitePassStatus).font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 Section("账号") {
                     LabeledContent("管理员", value: store.email)
-                    Button("退出登录", role: .destructive) { store.logout() }
+                    Button("退出登录", role: .destructive) { confirmLogout = true }
                 }
                 Section {
-                    Text("kotiya 管理后台 v2.8.16 · 原生 SwiftUI · iPad 双栏")
+                    Text("kotiya 管理 2.9.0")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+            }
+            .confirmationDialog("退出登录？", isPresented: $confirmLogout, titleVisibility: .visible) {
+                Button("退出", role: .destructive) { store.logout() }
+                Button("取消", role: .cancel) {}
             }
             .frame(maxWidth: 900).frame(maxWidth: .infinity)
             .navigationTitle("设置")
@@ -651,20 +654,33 @@ struct AdminWebPreview: UIViewRepresentable {
                 try { existing = JSON.parse(localStorage.getItem('kotiya-user') || 'null'); } catch (e) {}
                 if (!(existing && existing.token && existing.name === \(jsStr(siteName)))) {
                   var n = \(jsStr(siteName)).trim().toLowerCase();
-                  var em = /^[a-z0-9]+$/.test(n) ? n + '@kotiya.local'
-                    : 'u' + Array.from(new TextEncoder().encode(n)).map(function(b){ return b.toString(16).padStart(2,'0'); }).join('') + '@kotiya.local';
-                  fetch('https://zfiadjblxybzfgqmdsby.supabase.co/auth/v1/token?grant_type=password',
-                    {method:'POST',
-                     headers:{'apikey':'sb_publishable_N9uKbceVZGmv79sWJAgISA_mEmyIrzm','Content-Type':'application/json'},
-                     body:JSON.stringify({email:em, password:\(jsStr(sitePass))})})
-                    .then(function(r){ return r.json(); })
-                    .then(function(j){
-                      if (j.access_token) {
-                        localStorage.setItem('kotiya-user', JSON.stringify(
-                          {name:\(jsStr(siteName)), email:em, token:j.access_token, refresh:j.refresh_token || null}));
-                        location.reload();
-                      }
-                    }).catch(function(){});
+                  var emPromise;
+                  if (/^[a-z0-9]+$/.test(n)) {
+                    emPromise = Promise.resolve(n + '@kotiya.local');
+                  } else {
+                    var bytes = new TextEncoder().encode(n);
+                    if (bytes.length <= 28) {
+                      emPromise = Promise.resolve('u' + Array.from(bytes).map(function(b){ return b.toString(16).padStart(2,'0'); }).join('') + '@kotiya.local');
+                    } else {
+                      emPromise = crypto.subtle.digest('SHA-256', bytes).then(function(h){
+                        return 'u' + Array.from(new Uint8Array(h)).slice(0,28).map(function(b){ return b.toString(16).padStart(2,'0'); }).join('') + '@kotiya.local';
+                      });
+                    }
+                  }
+                  emPromise.then(function(em){
+                    return fetch('https://zfiadjblxybzfgqmdsby.supabase.co/auth/v1/token?grant_type=password',
+                      {method:'POST',
+                       headers:{'apikey':'sb_publishable_N9uKbceVZGmv79sWJAgISA_mEmyIrzm','Content-Type':'application/json'},
+                       body:JSON.stringify({email:em, password:\(jsStr(sitePass))})})
+                      .then(function(r){ return r.json(); })
+                      .then(function(j){
+                        if (j.access_token) {
+                          localStorage.setItem('kotiya-user', JSON.stringify(
+                            {name:\(jsStr(siteName)), email:em, token:j.access_token, refresh:j.refresh_token || null}));
+                          location.reload();
+                        }
+                      });
+                  }).catch(function(){});
                 }
               }
             } catch (e) {}
@@ -759,6 +775,7 @@ struct TabIn: ViewModifier {
 
 /// 黄色齿轮缓慢持续旋转。
 struct SpinningGear: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var angle = 0.0
     var body: some View {
         Image(systemName: "gearshape.fill")
@@ -766,6 +783,7 @@ struct SpinningGear: View {
             .foregroundStyle(Color(red: 1, green: 0.85, blue: 0))
             .rotationEffect(.degrees(angle))
             .onAppear {
+                guard !reduceMotion else { return }
                 withAnimation(.linear(duration: 14).repeatForever(autoreverses: false)) {
                     angle = 360
                 }
@@ -1202,24 +1220,25 @@ struct UserDetailView: View {
     }
     @State private var status = ""
     @State private var mediaExpanded = false
-    @State private var mediaLimit = 50  // v2.3.4：媒体分页，前 50 + 再显示 50
+    @State private var mediaLimit = 50
     @State private var savingPerms: Set<String> = []
     @State private var confirmDelete = false
+    @State private var confirmReverify = false
     @Environment(\.dismiss) var dismiss
     var body: some View {
         Form {
             Section(user.name) {
                 Text(user.account ?? "").font(.caption).foregroundStyle(.secondary)
-                if user.is_admin == true { Text("管理员默认全部权限") }
+                if user.is_admin == true { Text("管理员拥有全部权限") }
             }
-            Section("权限（开关即时保存）") {
+            Section("权限") {
                 permToggle("网盘进入", "drive", $permDrive)
                 permToggle("网盘上传", "drive_upload", $permUpload)
                 permToggle("学习区", "study", $permStudy)
             }
             Section {
-                Button("要求再次验证学习图案") {
-                    Task { status = await store.requireReverify(name: user.name) ? "已要求，下次进入学习区生效" : "保存失败" }
+                Button("重置学习验证") {
+                    confirmReverify = true
                 }
                 if !status.isEmpty { Text(status).font(.caption).foregroundStyle(.secondary) }
             }
@@ -1230,24 +1249,40 @@ struct UserDetailView: View {
                 }
             }
         }
-        .confirmationDialog("删掉 \(user.name)？账号和权限都会消失，不可恢复。",
+        .confirmationDialog("重新验证学习图案？", isPresented: $confirmReverify, titleVisibility: .visible) {
+            Button("确认") {
+                Task { status = await store.requireReverify(name: user.name) ? "已生效，下次进入学习区时验证" : "保存失败" }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("\(user.name) 下次进入学习区时需要重新绘制解锁图案。")
+        }
+        .confirmationDialog("删除 \(user.name)？不可恢复。",
                             isPresented: $confirmDelete, titleVisibility: .visible) {
             Button("删除", role: .destructive) {
                 Task {
                     guard let account = user.account, !account.isEmpty else {
-                        status = "这个用户没有账号名，删不了（后端数据异常）"; return
+                        status = "缺少账号标识，无法删除"; return
                     }
                     if await store.deleteUser(account: account) {
                         await store.loadAllUsers(); dismiss()
-                    } else { status = "删除失败，确认 SQL 已跑" }
+                    } else { status = "删除失败，请稍后重试" }
                 }
             }
             Button("取消", role: .cancel) {}
         }
         .frame(maxWidth: 900).frame(maxWidth: .infinity)
-        .navigationTitle("用户权限")
+        .navigationTitle("用户详情")
         .task { if !store.driveLoaded { await store.loadDrive() } }
-        .refreshable { await store.loadDrive(); await store.loadAllUsers() }
+        .refreshable {
+            await store.loadDrive()
+            await store.loadAllUsers()
+            if let fresh = store.allUsers.first(where: { $0.id == user.id }) {
+                permDrive = fresh.perm_drive ?? false
+                permUpload = fresh.perm_drive_upload ?? false
+                permStudy = fresh.perm_study ?? false
+            }
+        }
     }
     private func sizeText(_ bytes: Int64) -> String {
         bytes > 0 ? ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) : "大小未知"
@@ -1357,15 +1392,19 @@ struct AuditLogView: View {
     @State private var loadFailed = false
     var body: some View {
         List {
-            if loadFailed { Text("操作日志加载失败，下拉重试（不是没人操作过）").foregroundStyle(.red) }
+            if loadFailed { Text("加载失败，下拉重试").foregroundStyle(.red) }
             if rows.isEmpty && !loadFailed {
-                Text("暂无操作记录").foregroundStyle(.secondary)
+                Text("暂无记录").foregroundStyle(.secondary)
             }
             ForEach(rows) { r in
-            VStack(alignment: .leading) {
-                Text("\(r.action) · \(r.target)").font(.subheadline.bold())
-                Text("\(r.actor) \(r.detail)").font(.caption).foregroundStyle(.secondary)
-            }
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack {
+                        Text("\(r.action) · \(r.target)").font(.subheadline.bold())
+                        Spacer()
+                        Text(r.dateText).font(.caption2).foregroundStyle(.secondary)
+                    }
+                    Text("\(r.actor) \(r.detail)").font(.caption).foregroundStyle(.secondary)
+                }
             }
         }
         .frame(maxWidth: 900).frame(maxWidth: .infinity)
@@ -1375,57 +1414,98 @@ struct AuditLogView: View {
     }
     private func reload() async {
         if let loaded = await store.loadAudit() { rows = loaded; loadFailed = false }
-        else if rows.isEmpty { loadFailed = true }  // v2.3.4：已有数据时重复加载失败不误报、不清空
+        else if rows.isEmpty { loadFailed = true }
     }
 }
 struct ScheduleView: View {
     @EnvironmentObject var store: AdminStore
-    @State private var text = ""; @State private var date = Date().addingTimeInterval(3600); @State private var status = ""
+    @State private var text = ""
+    @State private var date = Date().addingTimeInterval(3600)
+    @State private var status = ""
     @State private var submitting = false
     @State private var pending: [ScheduledAnnouncement] = []
+    @State private var loadFailed = false
+    @State private var cancelTarget: ScheduledAnnouncement?
+    private static let isoFrac: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    private static let isoPlain = ISO8601DateFormatter()
+    private static let displayFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f
+    }()
+    private func formatPublishAt(_ raw: String) -> String {
+        guard let d = Self.isoFrac.date(from: raw) ?? Self.isoPlain.date(from: raw) else { return raw }
+        return Self.displayFmt.string(from: d)
+    }
     var body: some View {
         Form {
-            TextField("公告内容", text: $text, axis: .vertical)
-            DatePicker("发布时间", selection: $date)
-            Button(submitting ? "提交中…" : "定时发布") {
-                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmed.isEmpty { status = "公告内容不能为空" }
-                else if date <= Date() { status = "发布时间要在未来" }
-                else {
-                    submitting = true
-                    Task {
-                        status = await store.scheduleAnnouncement(text: trimmed, at: date) ? "已安排（服务端定时）" : "失败"
-                        if let rows = await store.loadScheduledAnnouncements() { pending = rows }
-                        submitting = false
+            Section {
+                TextField("公告内容（留空为撤下公告）", text: $text, axis: .vertical)
+                    .lineLimit(2...4)
+                DatePicker("发布时间", selection: $date)
+                Button(submitting ? "提交中…" : "添加定时") {
+                    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmed.count > 200 { status = "内容不能超过 200 字" }
+                    else if date <= Date() { status = "请选择未来的时间" }
+                    else {
+                        submitting = true
+                        Task {
+                            let ok = await store.scheduleAnnouncement(text: trimmed, at: date)
+                            status = ok ? "已安排" : "保存失败，请重试"
+                            if ok { text = "" }
+                            await reload()
+                            submitting = false
+                        }
                     }
                 }
+                .disabled(submitting)
+                if !status.isEmpty { Text(status).font(.caption).foregroundStyle(.secondary) }
             }
-            .disabled(submitting)
-            if !status.isEmpty { Text(status).font(.caption) }
+            if loadFailed {
+                Section { Text("列表加载失败，下拉重试").foregroundStyle(.red).font(.caption) }
+            }
             if !pending.isEmpty {
-                Section("待发布（可取消）") {
+                Section("待发布") {
                     ForEach(pending) { row in
                         HStack {
-                            VStack(alignment: .leading) {
+                            VStack(alignment: .leading, spacing: 2) {
                                 Text(row.text.isEmpty ? "撤下公告" : row.text)
-                                Text(row.publish_at).font(.caption).foregroundStyle(.secondary)
+                                Text(formatPublishAt(row.publish_at)).font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
-                            Button("取消", role: .destructive) {
-                                Task {
-                                    if await store.cancelScheduledAnnouncement(id: row.id) {
-                                        pending.removeAll { $0.id == row.id }
-                                    } else { status = "取消失败" }
-                                }
-                            }
+                            Button("取消", role: .destructive) { cancelTarget = row }
                         }
                     }
                 }
             }
         }
-        .task { if let rows = await store.loadScheduledAnnouncements() { pending = rows } }
+        .confirmationDialog("取消这条定时？", isPresented: Binding(
+            get: { cancelTarget != nil },
+            set: { if !$0 { cancelTarget = nil } }), titleVisibility: .visible) {
+            Button("取消定时", role: .destructive) {
+                if let row = cancelTarget {
+                    Task {
+                        if await store.cancelScheduledAnnouncement(id: row.id) {
+                            pending.removeAll { $0.id == row.id }
+                        } else { status = "取消失败" }
+                    }
+                }
+                cancelTarget = nil
+            }
+            Button("保留", role: .cancel) { cancelTarget = nil }
+        }
+        .task { await reload() }
+        .refreshable { await reload() }
         .frame(maxWidth: 900).frame(maxWidth: .infinity)
-        .navigationTitle("公告定时")
+        .navigationTitle("定时公告")
+    }
+    private func reload() async {
+        if let rows = await store.loadScheduledAnnouncements() { pending = rows; loadFailed = false }
+        else if pending.isEmpty { loadFailed = true }
     }
 }
 
@@ -1625,18 +1705,18 @@ struct WeatherMapCard: View {
                             scale = min(max(lastScale * value.magnification, 1), 4)
                             if scale <= 1 { offset = .zero; lastOffset = .zero }
                             else {
-                                // 缩小后把偏移夹回实际尺寸范围，不露白
                                 let maxX = (scale - 1) * mapW / 2
                                 let maxY = (scale - 1) * mapH / 2
-                                offset = CGSize(width: min(max(offset.width, -maxX), maxX),
-                                                height: min(max(offset.height, -maxY), maxY))
+                                let clamped = CGSize(width: min(max(offset.width, -maxX), maxX),
+                                                     height: min(max(offset.height, -maxY), maxY))
+                                offset = clamped
+                                lastOffset = clamped
                             }
                         }
-                        .onEnded { _ in lastScale = scale }
-                        .simultaneously(with: DragGesture(minimumDistance: scale > 1 ? 8 : 10000)  // 未放大不抢页面滚动
+                        .onEnded { _ in lastScale = scale; lastOffset = offset }
+                        .simultaneously(with: DragGesture(minimumDistance: scale > 1 ? 8 : 10000)
                             .onChanged { value in
                                 guard scale > 1 else { return }
-                                // v2.3.0 限幅按实际卡片尺寸（iPad 大卡能拖到边，手机不露白）
                                 let maxX = (scale - 1) * mapW / 2
                                 let maxY = (scale - 1) * mapH / 2
                                 offset = CGSize(
@@ -1652,7 +1732,6 @@ struct WeatherMapCard: View {
                 }
             }
             .aspectRatio(120.0/50.0, contentMode: .fit)
-            // 温度图例：颜色对应多少度一眼看懂
             HStack(spacing: 6) {
                 Text("-10℃").font(.caption2).foregroundStyle(.secondary)
                 LinearGradient(colors: [-10, 0, 10, 20, 28, 36].map { tempColor(Double($0)) },
@@ -1662,9 +1741,9 @@ struct WeatherMapCard: View {
             }
             HStack {
                 if loading { ProgressView().controlSize(.small) }
-                Text(temps != nil ? "Open-Meteo 实时\(updatedAt.map { " · \(Self.timeText($0)) 更新" } ?? "") · 双指放大拖动 · 双击还原"
-                     : loadFailed ? "气温没拉到（图上是纬度模拟色，不是实时）"
-                     : "Open-Meteo 加载中…")
+                Text(temps != nil ? (updatedAt.map { "\(Self.timeText($0)) 更新" } ?? "实时气温")
+                     : loadFailed ? "加载失败"
+                     : "加载中…")
                     .font(.caption).foregroundStyle(loadFailed && temps == nil ? Color.red : Color.secondary)
                 if loadFailed && temps == nil {
                     Button("重试") { Task { await load() } }.font(.caption)
@@ -1676,8 +1755,6 @@ struct WeatherMapCard: View {
                     in: RoundedRectangle(cornerRadius: 36))
         .overlay(RoundedRectangle(cornerRadius: 36)
             .strokeBorder(Color.primary.opacity(0.08)))
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(temps != nil ? "全球实时气温地图，已加载" : "全球气温地图，实时数据未加载")
         .task { if temps == nil { await load() } }
     }
     private static let tempStops: [(Double, (Double, Double, Double))] = [
@@ -1695,8 +1772,11 @@ struct WeatherMapCard: View {
         }
         return .red
     }
+    private static let clockFmt: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "HH:mm"; return f
+    }()
     static func timeText(_ d: Date) -> String {
-        let f = DateFormatter(); f.dateFormat = "HH:mm"; return f.string(from: d)
+        Self.clockFmt.string(from: d)
     }
     func load() async {
         loading = true; loadFailed = false

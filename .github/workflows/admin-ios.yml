@@ -3,6 +3,14 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+    paths:
+      - "admin-ios/**"
+      - ".github/workflows/admin-ios.yml"
+
+concurrency:
+  group: admin-ios-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: macos-latest

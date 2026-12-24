@@ -50,12 +50,17 @@ struct KotiyaAdminApp: App {
                     .onAppear { unlock() }
                 } else {
                     ContentView().environmentObject(store)
+                        .onOpenURL { url in
+                            if url.scheme == "kotiya-admin", let host = url.host {
+                                UserDefaults.standard.set(host, forKey: "pendingShortcut")
+                                NotificationCenter.default.post(name: .kotiyaShortcut, object: nil)
+                            }
+                        }
                 }
             }
             .tint(Color(red: 0.85, green: 0.25, blue: 0.30))
-            // 切后台/非活跃即重新上锁，回前台要再过面容
+            // 切后台即重新上锁，回前台需重新验证
             .onChange(of: scenePhase) { _, phase in
-                // 只在真进后台时上锁，面容弹窗的 inactive 不打架
                 if phase == .background { unlocked = false }
             }
         }
@@ -64,13 +69,21 @@ struct KotiyaAdminApp: App {
         let ctx = LAContext()
         var err: NSError?
         if ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) {
-            ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "解锁 kotiya 管理后台") { ok, _ in
-                DispatchQueue.main.async { unlocked = ok }
+            lockMessage = ""
+            ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "解锁 kotiya 管理") { ok, evalErr in
+                DispatchQueue.main.async {
+                    unlocked = ok
+                    if !ok, let evalErr {
+                        let code = (evalErr as NSError).code
+                        if code != LAError.userCancel.rawValue && code != LAError.systemCancel.rawValue {
+                            lockMessage = "验证失败，请重试"
+                        }
+                    }
+                }
             }
         } else {
-            // 面容不可用保持锁定，不静默放行
             unlocked = false
-            lockMessage = "面容不可用，去系统设置恢复面容/密码后再解锁。"
+            lockMessage = "面容不可用，请先在系统设置中开启。"
         }
     }
 }

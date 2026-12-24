@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Security
 import UserNotifications
@@ -7,13 +8,10 @@ struct DriveFile: Identifiable, Codable, Equatable {
     let name: String
     /// Storage list returns id == nil for folders (e.g. avatars/).
     let fileId: String?
-    /// v2.3.2：Storage list 返回的 metadata（含大小），汇总占用用；旧数据可能缺失。
     let metadata: Metadata?
     struct Metadata: Codable, Equatable { let size: Int64?; let mimetype: String? }
     var size: Int64 { metadata?.size ?? 0 }
     var id: String { name }
-    /// 受保护文件（与安卓/网页对齐）：学习同步包、头像、gate 视频只看不删，
-    /// 新旧路径都算；回收站 trash/ 不受保护，可真删清理。
     var isTrash: Bool { name.hasPrefix("trash/") || name.contains("/trash/") }
     var isProtected: Bool {
         name.hasPrefix("anki/") || name.hasPrefix("avatars/")
@@ -29,14 +27,22 @@ struct GuestMessage: Identifiable, Codable {
     let name: String
     let text: String
     let created_at: String
-    var dateText: String {
+    private static let isoFrac: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let d = f.date(from: created_at) ?? ISO8601DateFormatter().date(from: created_at)
-        guard let d else { return created_at }
-        let out = DateFormatter()
-        out.dateFormat = "yyyy-MM-dd HH:mm"
-        return out.string(from: d)
+        return f
+    }()
+    private static let isoPlain = ISO8601DateFormatter()
+    private static let outFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f
+    }()
+    var dateText: String {
+        guard let d = Self.isoFrac.date(from: created_at) ?? Self.isoPlain.date(from: created_at) else {
+            return created_at
+        }
+        return Self.outFmt.string(from: d)
     }
 }
 
@@ -125,10 +131,14 @@ final class AdminStore: ObservableObject {
     /// 换来每次打开秒进；面容锁仍按用户设置（默认关）。
     @Published var sessionValidated: Bool = false
     @Published var cacheSavedAt: Date?
+    private static let cacheTimeFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
     var cacheText: String? {
         guard let d = cacheSavedAt else { return nil }
-        let f = DateFormatter(); f.dateFormat = "HH:mm"
-        return "显示 \(f.string(from: d)) 的缓存，后台更新中…"
+        return "\(Self.cacheTimeFmt.string(from: d)) 缓存，更新中…"
     }
     @Published var validatingSession = false
     @Published var sessionValidationError: String?
@@ -189,9 +199,12 @@ final class AdminStore: ObservableObject {
                               driveFiles: driveFiles, ankiFiles: ankiFiles,
                               avatarFiles: avatarFiles, pageVersion: pageVersion,
                               gateEnabled: gateEnabled, savedAt: Date())
-        if let data = try? JSONEncoder().encode(s) {
-            try? data.write(to: Self.cacheURL, options: .atomic)
-            cacheSavedAt = s.savedAt
+        let url = Self.cacheURL
+        cacheSavedAt = s.savedAt
+        Task.detached(priority: .utility) {
+            if let data = try? JSONEncoder().encode(s) {
+                try? data.write(to: url, options: .atomic)
+            }
         }
     }
     private func clearCache() {
@@ -291,21 +304,27 @@ final class AdminStore: ObservableObject {
         let n = name.trimmingCharacters(in: .whitespaces).lowercased()
         if n.contains("@") { return n }
         if n.allSatisfy({ $0.isLetter || $0.isNumber }) && n.allSatisfy({ $0.isASCII }) { return n + "@kotiya.local" }
-        let hex = Array(n.utf8).map { String(format: "%02x", $0) }.joined()
+        let bytes = Array(n.utf8)
+        let target: [UInt8]
+        if bytes.count <= 28 {
+            target = bytes
+        } else {
+            target = Array(SHA256.hash(data: Data(bytes)).prefix(28))
+        }
+        let hex = target.map { String(format: "%02x", $0) }.joined()
         return "u" + hex + "@kotiya.local"
     }
     func login(email rawEmail: String, password: String) async {
         let email = Self.emailForName(rawEmail)
         busy = true; errorText = nil
         defer { busy = false }
-        // 换号隔离：先作废旧会话，校验期间绝不用旧 refresh token
         sessionSeq += 1
         messageLoadSeq += 1; driveLoadSeq += 1
         announcementLoadSeq += 1; usersLoadSeq += 1
         refreshTask?.cancel(); refreshTask = nil
-        cancelRefreshAll()  // v2.3.4：旧会话刷新不吞新账号首次刷新
-        clearCache()  // 换号不留上一账号缓存
-        clearInMemoryData()  // v2.3.4：换号清内存数据，防串号显示上一账号内容
+        cancelRefreshAll()
+        clearCache()
+        clearInMemoryData()
         token = nil; sessionValidated = false
         Keychain.delete("adminToken"); Keychain.delete("adminRefresh")
         do {
@@ -315,29 +334,28 @@ final class AdminStore: ObservableObject {
             struct Resp: Decodable { let access_token: String; let refresh_token: String? }
             let r = try JSONDecoder().decode(Resp.self, from: data)
             token = r.access_token
-            sessionValidated = false  // 校验管理员前不进后台界面
+            sessionValidated = false
             do {
                 _ = try await request("/rest/v1/rpc/admin_list_users", method: "POST", body: [:], auth: true, allowRefresh: false)
             } catch let e as URLError {
-                // v2.3.4：校验断网不误报「不是管理员」，区分网络错误与 403
                 token = nil; sessionValidated = false
                 errorText = e.code == .notConnectedToInternet
-                    ? "登录校验失败：没网，检查网络后重试（不是账号问题）。"
-                    : "登录校验失败：网络错误（\(e.code.rawValue)），稍后重试（不是账号问题）。"
+                    ? "网络不可用，请检查后重试"
+                    : "网络错误，请稍后重试"
                 return
             } catch {
                 token = nil; sessionValidated = false
                 let code = (error as NSError).code
-                errorText = code == 403 ? "这个账号不是管理员，不能进管理后台。"
-                    : code == 401 ? "登录校验失败：登录状态被服务端拒绝，请重新登录。"
-                    : (500...599).contains(code) ? "登录校验失败：服务器错误（\(code)），稍后重试（不是账号问题）。"
-                    : "登录校验失败（\(code)），稍后重试。"
+                errorText = code == 403 ? "该账号不是管理员"
+                    : code == 401 ? "登录已失效，请重试"
+                    : (500...599).contains(code) ? "服务器繁忙（\(code)），稍后重试"
+                    : "登录校验失败（\(code)）"
                 return
             }
             sessionValidated = true
             self.email = email
             if !Keychain.set(r.access_token, key: "adminToken") {
-                settingsError = "登录状态没存进钥匙串，重开 App 可能要重新登录。"
+                settingsError = "登录状态保存失败，重开可能需重新登录"
             }
             if let rt = r.refresh_token { _ = Keychain.set(rt, key: "adminRefresh") }
             UserDefaults.standard.removeObject(forKey: "adminToken")
@@ -346,26 +364,33 @@ final class AdminStore: ObservableObject {
             await refreshAll()
         } catch let e as URLError {
             errorText = e.code == .notConnectedToInternet
-                ? "登录失败：没网，检查网络后重试。"
-                : "登录失败：网络错误（\(e.code.rawValue)），稍后重试。"
+                ? "网络不可用，请检查后重试"
+                : "网络错误，请稍后重试"
         } catch {
             let code = (error as NSError).code
             errorText = (400...499).contains(code)
-                ? "登录失败：账号或密码不对。"
-                : "登录失败：服务器错误（\(code)），稍后重试。"
+                ? "账号或密码不正确"
+                : "服务器繁忙（\(code)），稍后重试"
         }
     }
 
-    /// 冷启动复验：刷新后确认仍是管理员才进后台。
-    /// 网络失败保留会话可重试；服务端明确拒绝才清会话。
     func validateStoredSession() async {
         guard let token, !sessionValidated, !validatingSession else { return }
         if !Self.tokenExpiredOrNear(token) { sessionValidated = true; return }
         validatingSession = true; sessionValidationError = nil
         defer { validatingSession = false }
         let seq = sessionSeq
-        _ = await refreshSession()
-        guard seq == sessionSeq, token != nil else { return }
+        let refreshed = await refreshSession()
+        guard seq == sessionSeq else { return }
+        if !refreshed {
+            if lastRefreshRejected {
+                expireSession(message: "登录已过期，请重新登录")
+            } else {
+                sessionValidationError = "网络不稳，请重试"
+            }
+            return
+        }
+        guard self.token != nil else { return }
         do {
             let data = try await request("/rest/v1/rpc/admin_list_users", method: "POST",
                                          body: [:], auth: true, allowRefresh: false)
@@ -377,14 +402,14 @@ final class AdminStore: ObservableObject {
             await refreshAll()
         } catch let e as URLError {
             sessionValidationError = e.code == .timedOut
-                ? "验证超时，登录状态保留，点重试。" : "没网，登录状态保留，点重试。"
+                ? "验证超时，请重试" : "网络不可用，请重试"
         } catch {
             let code = (error as NSError).code
             if code == 401 || code == 403 {
                 logout()
-                errorText = "登录已失效或账号已被降权，请重新登录。"
+                errorText = "登录已失效，请重新登录"
             } else {
-                sessionValidationError = "验证失败，登录状态保留，点重试。"
+                sessionValidationError = "验证失败，请重试"
             }
         }
     }
@@ -554,9 +579,8 @@ final class AdminStore: ObservableObject {
         driveLoading = true
         defer { if seq == driveLoadSeq { driveLoading = false } }
         do {
-            let all = try await listStorageRecursive(bucket: "drive", prefix: "")
+            let all = try await listStorageRecursive(bucket: "drive", prefix: "", skipTrash: true)
             guard seq == driveLoadSeq, sSeq == sessionSeq else { return }
-            // v2.3.4：旧路径 avatars/（drive 桶）不再过滤藏没，进网盘页「旧路径」区显示
             driveFiles = all.filter {
                 !$0.name.hasPrefix("trash/")
                     && !$0.name.hasPrefix("anki/") && !$0.name.contains("/anki/")
@@ -566,34 +590,32 @@ final class AdminStore: ObservableObject {
             driveLoaded = true; driveError = nil; saveCache()
         } catch {
             guard seq == driveLoadSeq, sSeq == sessionSeq else { return }
-            // v2.3.4：已有数据时重复加载失败不误报、不清空，保留旧列表
-            if !driveLoaded { driveError = "网盘列表加载失败，下拉重试。" }
+            if !driveLoaded { driveError = "网盘加载失败，下拉重试" }
         }
         do {
             let avatars = try await listStorageRecursive(bucket: "assets", prefix: "avatars/")
             if seq == driveLoadSeq, sSeq == sessionSeq { avatarFiles = avatars }
         } catch {
-            // 已有头像数据时重复加载失败不误报；从没加载到才提示
             if seq == driveLoadSeq, sSeq == sessionSeq, driveError == nil, avatarFiles.isEmpty {
-                driveError = "头像列表加载失败，下拉重试。"
+                driveError = "头像加载失败，下拉重试"
             }
         }
         await loadPageVersion()
     }
 
-    /// 列一层；HTTP 非 2xx 抛错（不解码成空数组）。
     private func listStorage(bucket: String, prefix: String) async throws -> [DriveFile] {
         guard let url = URL(string: base + "/storage/v1/object/list/" + bucket) else {
             throw NSError(domain: "KotiyaAdmin", code: -1,
                           userInfo: [NSLocalizedDescriptionKey: "列表地址无效"])
         }
+        let sSeq = sessionSeq
         var req = URLRequest(url: url)
         req.timeoutInterval = 18
         req.httpMethod = "POST"
         req.setValue(anonKey, forHTTPHeaderField: "apikey")
-        req.setValue("Bearer " + (token ?? anonKey), forHTTPHeaderField: "Authorization")
+        let sentToken = token
+        req.setValue("Bearer " + (sentToken ?? anonKey), forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        // v2.3.2：分页拉满（学习媒体一个目录几千条，旧版 limit 1000 静默截断，数量/占用都不准）
         var all: [DriveFile] = []
         var offset = 0
         while true {
@@ -601,13 +623,18 @@ final class AdminStore: ObservableObject {
                 ["prefix": prefix, "limit": 1000, "offset": offset,
                  "sortBy": ["column": "name", "order": "asc"]])
             var (data, resp) = try await URLSession.shared.data(for: req)
-            if (resp as? HTTPURLResponse)?.statusCode == 401, await refreshSession() {
+            if (resp as? HTTPURLResponse)?.statusCode == 401,
+               sSeq == sessionSeq, token == sentToken,
+               await refreshSession() {
+                guard sSeq == sessionSeq else {
+                    throw NSError(domain: "KotiyaAdmin", code: 401, userInfo: [NSLocalizedDescriptionKey: "登录已过期"])
+                }
                 req.setValue("Bearer " + (token ?? anonKey), forHTTPHeaderField: "Authorization")
                 (data, resp) = try await URLSession.shared.data(for: req)
             }
             guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                if code == 401 { expireIfRefreshRejected() }  // v2.3.4：被踢清缓存+内存
+                if code == 401, sSeq == sessionSeq, token == sentToken { expireIfRefreshRejected() }
                 throw NSError(domain: "KotiyaAdmin", code: code,
                               userInfo: [NSLocalizedDescriptionKey: "HTTP \(code)"])
             }
@@ -619,15 +646,16 @@ final class AdminStore: ObservableObject {
         return all
     }
 
-    /// 递归列全部文件，返回完整路径（prefix + name）；深度封顶防环。
-    private func listStorageRecursive(bucket: String, prefix: String, depth: Int = 0) async throws -> [DriveFile] {
+    private func listStorageRecursive(bucket: String, prefix: String, depth: Int = 0, skipTrash: Bool = false) async throws -> [DriveFile] {
         let entries = try await listStorage(bucket: bucket, prefix: prefix)
         var out: [DriveFile] = []
         for e in entries {
             if e.fileId != nil {
                 out.append(DriveFile(name: prefix + e.name, fileId: e.fileId, metadata: e.metadata))
             } else if depth < 4 {
-                out += try await listStorageRecursive(bucket: bucket, prefix: prefix + e.name + "/", depth: depth + 1)
+                let nextPrefix = prefix + e.name + "/"
+                if skipTrash && (e.name == "trash" || nextPrefix.contains("/trash/")) { continue }
+                out += try await listStorageRecursive(bucket: bucket, prefix: nextPrefix, depth: depth + 1, skipTrash: skipTrash)
             }
         }
         return out
@@ -652,29 +680,30 @@ final class AdminStore: ObservableObject {
             gateLoadedValue = gateEnabled
             gateLoaded = true; settingsError = nil
         } catch {
-            // 已有开屏状态时重复加载失败不误报，保留已加载值
-            if sSeq == sessionSeq, !gateLoaded { settingsError = "开屏开关状态加载失败，先重试再拨。" }
+            if sSeq == sessionSeq, !gateLoaded { settingsError = "开屏状态加载失败，下拉重试" }
         }
     }
     private var gateSaving = false
     private var gateRollbackValue: Bool?
-    /// 串行保存：保存中再拨只记最终值，循环补存，不并发乱序；失败回滚。
     func saveGate(_ value: Bool? = nil) async {
         let target = value ?? gateEnabled
         if gateRollbackValue == target { gateRollbackValue = nil; return }
         if gateLoadedValue == target { return }
-        if gateSaving { return }  // 循环会读最新 gateEnabled 补存
+        if gateSaving { return }
+        let sSeq = sessionSeq
         gateSaving = true
         defer { gateSaving = false }
-        while gateLoadedValue != gateEnabled {
+        while sSeq == sessionSeq, gateLoadedValue != gateEnabled {
             let sent = gateEnabled
             do {
                 _ = try await request("/rest/v1/site_config", method: "POST",
                                       body: ["key": "gate_enabled", "value": sent ? "1" : "0"],
                                       auth: true, prefer: "resolution=merge-duplicates")
+                guard sSeq == sessionSeq else { return }
                 gateLoadedValue = sent; gateLoaded = true; settingsError = nil
             } catch {
-                settingsError = "开屏开关保存失败，已拨回原值。"
+                guard sSeq == sessionSeq else { return }
+                settingsError = "保存失败，已恢复"
                 let rollback = gateLoadedValue ?? !sent
                 gateRollbackValue = rollback
                 gateEnabled = rollback
@@ -728,19 +757,26 @@ final class AdminStore: ObservableObject {
     private func storageRequest(path: String, method: String,
                                 body: [String: Any]) async throws -> Bool {
         guard let url = URL(string: base + path) else { return false }
+        let sSeq = sessionSeq
+        let sentToken = token
         var req = URLRequest(url: url)
         req.timeoutInterval = 18
         req.httpMethod = method
         req.setValue(anonKey, forHTTPHeaderField: "apikey")
-        req.setValue("Bearer " + (token ?? anonKey), forHTTPHeaderField: "Authorization")
+        req.setValue("Bearer " + (sentToken ?? anonKey), forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
         var (_, resp) = try await URLSession.shared.data(for: req)
-        if (resp as? HTTPURLResponse)?.statusCode == 401, await refreshSession() {
+        if (resp as? HTTPURLResponse)?.statusCode == 401,
+           sSeq == sessionSeq, token == sentToken,
+           await refreshSession() {
+            guard sSeq == sessionSeq else { return false }
             req.setValue("Bearer " + (token ?? anonKey), forHTTPHeaderField: "Authorization")
             (_, resp) = try await URLSession.shared.data(for: req)
         }
-        if (resp as? HTTPURLResponse)?.statusCode == 401 { _ = expireIfRefreshRejected() }
+        if (resp as? HTTPURLResponse)?.statusCode == 401, sSeq == sessionSeq, token == sentToken {
+            _ = expireIfRefreshRejected()
+        }
         guard let http = resp as? HTTPURLResponse else { return false }
         return (200..<300).contains(http.statusCode)
     }
@@ -878,11 +914,16 @@ extension AdminStore {
     }
     func requireReverify(name: String) async -> Bool {
         do {
-            let data = try await request("/rest/v1/site_config?select=value&key=eq.study_reverify")
+            let data = try await request("/rest/v1/site_config?select=value&key=eq.study_reverify", auth: true)
             struct Row: Decodable { let value: String }
+            let rows = try JSONDecoder().decode([Row].self, from: data)
             var map: [String: Double] = [:]
-            if let rows = try? JSONDecoder().decode([Row].self, from: data), let first = rows.first,
-               let obj = try? JSONSerialization.jsonObject(with: Data(first.value.utf8)) as? [String: Double] { map = obj }
+            if let first = rows.first, !first.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                guard let parsed = try JSONSerialization.jsonObject(with: Data(first.value.utf8)) as? [String: Double] else {
+                    return false
+                }
+                map = parsed
+            }
             map[name.lowercased()] = Date().timeIntervalSince1970 * 1000
             let json = String(data: try JSONSerialization.data(withJSONObject: map), encoding: .utf8) ?? "{}"
             _ = try await request("/rest/v1/site_config", method: "POST",
@@ -899,20 +940,36 @@ struct ScheduledAnnouncement: Identifiable, Decodable {
 }
 struct AuditEntry: Identifiable, Decodable {
     let id: Int; let created_at: String; let actor: String; let action: String; let target: String; let detail: String
+    private static let isoFrac: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    private static let isoPlain = ISO8601DateFormatter()
+    private static let outFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f
+    }()
+    var dateText: String {
+        guard let d = Self.isoFrac.date(from: created_at) ?? Self.isoPlain.date(from: created_at) else {
+            return created_at
+        }
+        return Self.outFmt.string(from: d)
+    }
 }
 extension AdminStore {
-    /// 失败返回 nil（与真空日志区分），界面明说加载失败。
     func loadAudit() async -> [AuditEntry]? {
         do {
             let data = try await request("/rest/v1/admin_audit_log?select=*&order=created_at.desc&limit=100", auth: true)
             return try JSONDecoder().decode([AuditEntry].self, from: data)
-        } catch { return nil }  // 失败由日志页自己显示，不往设置页留过期错误
+        } catch { return nil }
     }
-    // 定时公告服务端统一：三端只写 scheduled_announcements，pg_cron 到点发布。
     func scheduleAnnouncement(text: String, at date: Date) async -> Bool {
         let iso = ISO8601DateFormatter().string(from: date)
+        let trimmed = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
         return (try? await request("/rest/v1/scheduled_announcements", method: "POST",
-            body: ["text": text, "publish_at": iso, "status": "pending"], auth: true)) != nil
+            body: ["text": trimmed, "publish_at": iso, "status": "pending"], auth: true)) != nil
     }
     func loadScheduledAnnouncements() async -> [ScheduledAnnouncement]? {
         do {
@@ -923,8 +980,12 @@ extension AdminStore {
         } catch { return nil }
     }
     func cancelScheduledAnnouncement(id: Int) async -> Bool {
-        (try? await request("/rest/v1/scheduled_announcements?id=eq.\(id)&status=eq.pending",
-            method: "PATCH", body: ["status": "cancelled"], auth: true)) != nil
+        guard let data = try? await request("/rest/v1/scheduled_announcements?id=eq.\(id)&status=eq.pending",
+            method: "PATCH", body: ["status": "cancelled"], auth: true, prefer: "return=representation"),
+              let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            return false
+        }
+        return !rows.isEmpty
     }
     /// 返回没删掉的 id（界面保留选中并报错，不假装全删）。
     func deleteMessages(ids: [Int]) async -> [Int] {
@@ -1033,30 +1094,35 @@ extension AdminStore {
             driveError = "预览打不开：文件路径无效。"
             return nil
         }
+        let sSeq = sessionSeq
+        let sentToken = token
         var req = URLRequest(url: url)
         req.timeoutInterval = 18
         req.httpMethod = "POST"
         req.setValue(anonKey, forHTTPHeaderField: "apikey")
-        req.setValue("Bearer " + (token ?? anonKey), forHTTPHeaderField: "Authorization")
+        req.setValue("Bearer " + (sentToken ?? anonKey), forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: ["expiresIn": 3600])
         var signedData = try? await URLSession.shared.data(for: req)
-        if (signedData?.1 as? HTTPURLResponse)?.statusCode == 401, await refreshSession() {
+        if (signedData?.1 as? HTTPURLResponse)?.statusCode == 401,
+           sSeq == sessionSeq, token == sentToken,
+           await refreshSession() {
+            guard sSeq == sessionSeq else { return nil }
             req.setValue("Bearer " + (token ?? anonKey), forHTTPHeaderField: "Authorization")
             signedData = try? await URLSession.shared.data(for: req)
         }
         guard let (data, resp) = signedData else {
-            driveError = "预览打不开：没网或超时。"; return nil
+            driveError = "网络不可用，请重试"; return nil
         }
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(code),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let signed = obj["signedURL"] as? String else {
-            if code == 401, expireIfRefreshRejected() { return nil }
-            driveError = code == 401 ? "预览打不开：登录已过期。"
-                : code == 403 ? "预览打不开：没有权限。"
-                : code == 404 ? "预览打不开：文件不存在，可能已被删。"
-                : "预览打不开（\(code)），稍后重试。"
+            if code == 401, sSeq == sessionSeq, token == sentToken, expireIfRefreshRejected() { return nil }
+            driveError = code == 401 ? "登录已过期"
+                : code == 403 ? "无权限预览"
+                : code == 404 ? "文件不存在"
+                : "预览失败（\(code)）"
             return nil
         }
         driveError = nil
@@ -1064,24 +1130,29 @@ extension AdminStore {
     }
     func loadTrash() async -> [DriveFile]? {
         do { return try await listStorageRecursive(bucket: "drive", prefix: "trash/") }
-        catch { return nil }  // 失败由回收站页自己显示
+        catch { return nil }
     }
-    /// 清空后重列校验，返回剩余文件（nil = 校验本身失败）；不假成功。
     func clearTrash() async -> [DriveFile]? {
         guard let files = await loadTrash() else { return nil }
-        for f in files { await deleteDriveFile(f) }
+        if !files.isEmpty {
+            let names = files.map(\.name)
+            _ = try? await storageRequest(
+                path: "/storage/v1/object/drive", method: "DELETE",
+                body: ["prefixes": names])
+        }
         guard let remaining = await loadTrash() else { return nil }
-        if !remaining.isEmpty { settingsError = "回收站还有 \(remaining.count) 个文件没删掉。" }
+        if !remaining.isEmpty { settingsError = "还有 \(remaining.count) 个文件未清除" }
         return remaining
     }
 }
 
 
 enum Keychain {
-    /// 返回是否真写成功（迁移/保存凭据前必须验，不假成功）。
+    private static let service = "ci.kz.kotiya.admin"
     @discardableResult
     static func set(_ value: String, key: String) -> Bool {
         let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                kSecAttrService as String: service,
                                 kSecAttrAccount as String: key]
         let attrs: [String: Any] = [
             kSecValueData as String: Data(value.utf8),
@@ -1095,14 +1166,32 @@ enum Keychain {
     }
     static func get(_ key: String) -> String? {
         let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                kSecAttrService as String: service,
                                 kSecAttrAccount as String: key,
                                 kSecReturnData as String: true]
         var out: AnyObject?
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess,
-              let data = out as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
+        if SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess,
+           let data = out as? Data {
+            return String(data: data, encoding: .utf8)
+        }
+        // 兼容迁移无 service 旧项
+        let legacyQ: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                      kSecAttrAccount as String: key,
+                                      kSecReturnData as String: true]
+        var legacyOut: AnyObject?
+        guard SecItemCopyMatching(legacyQ as CFDictionary, &legacyOut) == errSecSuccess,
+              let data = legacyOut as? Data,
+              let str = String(data: data, encoding: .utf8) else { return nil }
+        if set(str, key: key) {
+            SecItemDelete([kSecClass as String: kSecClassGenericPassword,
+                           kSecAttrAccount as String: key] as CFDictionary)
+        }
+        return str
     }
     static func delete(_ key: String) {
+        SecItemDelete([kSecClass as String: kSecClassGenericPassword,
+                       kSecAttrService as String: service,
+                       kSecAttrAccount as String: key] as CFDictionary)
         SecItemDelete([kSecClass as String: kSecClassGenericPassword,
                        kSecAttrAccount as String: key] as CFDictionary)
     }

@@ -45,6 +45,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -101,6 +102,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -513,7 +515,10 @@ private fun LoginCard(
                 onValueChange = { email = it },
                 placeholder = { Text("管理员邮箱") },
                 singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Email,
+                    imeAction = ImeAction.Next,
+                ),
                 colors = glassFieldColors(),
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -530,6 +535,17 @@ private fun LoginCard(
                 onValueChange = { password = it },
                 placeholder = { Text("密码") },
                 singleLine = true,
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Password,
+                    imeAction = ImeAction.Done,
+                ),
+                keyboardActions = KeyboardActions(
+                    onDone = {
+                        if (email.isNotBlank() && password.isNotEmpty() && !busy) {
+                            onLogin(email.trim(), password)
+                        }
+                    },
+                ),
                 visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
                 trailingIcon = {
                     BounceIconButton(onClick = { showPassword = !showPassword }) {
@@ -556,7 +572,7 @@ private fun LoginCard(
         Spacer(Modifier.height(4.dp))
 
         InnerTonalPillButton(
-            text = "登录管理台",
+            text = "登录",
             enabled = email.isNotBlank() && password.isNotEmpty(),
             busy = busy,
             containerColor = MaterialTheme.colorScheme.primary.copy(alpha = if (darkTheme) 0.34f else 0.22f),
@@ -685,23 +701,33 @@ fun MessagesScreen(
                 if (filtered.isEmpty() && loading) {
                     LoadingGlassBox(text = "留言加载中…", backdrop = backdrop, darkTheme = darkTheme)
                 } else if (filtered.isEmpty()) {
-                    EmptyGlassBox(
-                        // 加载失败且无旧数据时明说失败，不伪装成「还没有留言」
-                        text = when {
-                            loadError != null && query.isBlank() -> "留言加载失败"
-                            query.isBlank() -> "还没有留言"
-                            else -> "没找到包含「$query」的留言"
-                        },
-                        subtitle = when {
-                            loadError != null && query.isBlank() ->
-                                "$loadError，下拉可以重试。"
-                            query.isBlank() -> "网站有新留言时会出现在这里，下拉可以刷新。"
-                            else -> "换个名字或关键词再搜搜。"
-                        },
-                        backdrop = backdrop,
-                        darkTheme = darkTheme,
-                        icon = Icons.Filled.ChatBubble,
-                    )
+                    PullRefreshContainer(
+                        isRefreshing = loading,
+                        onRefresh = onRefresh,
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState()),
+                        ) {
+                            EmptyGlassBox(
+                                text = when {
+                                    loadError != null && query.isBlank() -> "加载失败"
+                                    query.isBlank() -> "暂无留言"
+                                    else -> "未找到「$query」"
+                                },
+                                subtitle = when {
+                                    loadError != null && query.isBlank() -> "$loadError，下拉重试"
+                                    query.isBlank() -> "下拉刷新"
+                                    else -> "换个关键词试试"
+                                },
+                                backdrop = backdrop,
+                                darkTheme = darkTheme,
+                                icon = Icons.Filled.ChatBubble,
+                            )
+                        }
+                    }
                 } else {
                     PullRefreshContainer(
                         isRefreshing = loading,
@@ -867,23 +893,33 @@ fun MessagesScreen(
                 if (filtered.isEmpty() && loading) {
                     LoadingGlassBox(text = "留言加载中…", backdrop = backdrop, darkTheme = darkTheme)
                 } else if (filtered.isEmpty()) {
-                    EmptyGlassBox(
-                        // 加载失败且无旧数据时明说失败，不伪装成「还没有留言」
-                        text = when {
-                            loadError != null && query.isBlank() -> "留言加载失败"
-                            query.isBlank() -> "还没有留言"
-                            else -> "没找到包含「$query」的留言"
-                        },
-                        subtitle = when {
-                            loadError != null && query.isBlank() ->
-                                "$loadError，下拉可以重试。"
-                            query.isBlank() -> "网站有新留言时会出现在这里，下拉可以刷新。"
-                            else -> "换个名字或关键词再搜搜。"
-                        },
-                        backdrop = backdrop,
-                        darkTheme = darkTheme,
-                        icon = Icons.Filled.ChatBubble,
-                    )
+                    PullRefreshContainer(
+                        isRefreshing = loading,
+                        onRefresh = onRefresh,
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState()),
+                        ) {
+                            EmptyGlassBox(
+                                text = when {
+                                    loadError != null && query.isBlank() -> "加载失败"
+                                    query.isBlank() -> "暂无留言"
+                                    else -> "未找到「$query」"
+                                },
+                                subtitle = when {
+                                    loadError != null && query.isBlank() -> "$loadError，下拉重试"
+                                    query.isBlank() -> "下拉刷新"
+                                    else -> "换个关键词试试"
+                                },
+                                backdrop = backdrop,
+                                darkTheme = darkTheme,
+                                icon = Icons.Filled.ChatBubble,
+                            )
+                        }
+                    }
                 } else {
                     PullRefreshContainer(
                         isRefreshing = loading,
@@ -983,8 +1019,8 @@ fun MessagesScreen(
             title = "删掉这条留言？",
             // 正文截断显示：超长留言会把弹窗撑出屏幕（横屏尤其），删的仍是整条
             text = "${msg.displayName}：${msg.text.take(300)}" +
-                if (msg.text.length > 300) "…" else "" +
-                "\n\n删除后网站上所有人都会同步消失。",
+                (if (msg.text.length > 300) "…" else "") +
+                "\n\n删除后网站同步消失。",
             confirmText = "删除",
             confirmColor = MaterialTheme.colorScheme.error,
             onConfirm = {
@@ -1580,7 +1616,7 @@ fun AnnouncementScreen(
                             draft = next
                         }
                     },
-                    placeholder = { Text("输入公告内容（留空发布或点「撤下」即可隐藏）") },
+                    placeholder = { Text("输入公告内容") },
                     minLines = 5,
                     maxLines = 8,
                     colors = glassFieldColors(),
@@ -1588,18 +1624,38 @@ fun AnnouncementScreen(
                 )
                 Text(
                     text = if (remaining < 0) {
-                        "${draft.length} / ${AdminDataParser.MAX_ANNOUNCEMENT_LENGTH}" +
-                            "（已超 ${-remaining} 字，发布时会被截断，请删减）"
+                        "${draft.length} / ${AdminDataParser.MAX_ANNOUNCEMENT_LENGTH}（超出 ${-remaining} 字）"
                     } else {
-                        "${draft.length} / ${AdminDataParser.MAX_ANNOUNCEMENT_LENGTH}（剩余 $remaining 字）"
+                        "${draft.length} / ${AdminDataParser.MAX_ANNOUNCEMENT_LENGTH}"
                     },
                     fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (remaining < 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier
                         .align(Alignment.End)
                         .padding(end = 8.dp, bottom = 4.dp),
                 )
             }
+            }
+
+            var pendingUnpublish by remember { mutableStateOf(false) }
+            if (pendingUnpublish) {
+                AnimatedAlertDialog(
+                    title = "撤下当前公告？",
+                    text = "撤下后首页将不再显示公告横幅。",
+                    confirmText = "撤下",
+                    confirmColor = MaterialTheme.colorScheme.error,
+                    onConfirm = {
+                        pendingUnpublish = false
+                        onPublish("") { success ->
+                            if (success) {
+                                draft = ""
+                                lastSynced = ""
+                                pendingOnline = null
+                            }
+                        }
+                    },
+                    onDismiss = { pendingUnpublish = false },
+                )
             }
 
             StaggerEntrance(2) {
@@ -1609,8 +1665,6 @@ fun AnnouncementScreen(
             ) {
                 LiquidGlassButton(
                     onClick = {
-                        // 不预先把基线推进到草稿：发布失败时草稿仍算未发布修改，
-                        // 刷新不会拿线上内容覆盖它；成功后才同步基线。
                         val publishing = draft
                         onPublish(publishing) { success ->
                             if (success) {
@@ -1619,7 +1673,7 @@ fun AnnouncementScreen(
                             }
                         }
                     },
-                    enabled = !busy,
+                    enabled = !busy && remaining >= 0,
                     backdrop = backdrop,
                     darkTheme = darkTheme,
                     tint = MaterialTheme.colorScheme.primary,
@@ -1630,21 +1684,12 @@ fun AnnouncementScreen(
                     if (busy) {
                         CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.primary)
                     } else {
-                        Text("发布公告", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
+                        Text("发布", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
                     }
                 }
 
                 LiquidGlassButton(
-                    onClick = {
-                        // 撤下成功前不清编辑框：撤下失败时原文还在，不丢草稿
-                        onPublish("") { success ->
-                            if (success) {
-                                draft = ""
-                                lastSynced = ""
-                                pendingOnline = null
-                            }
-                        }
-                    },
+                    onClick = { pendingUnpublish = true },
                     enabled = !busy,
                     backdrop = backdrop,
                     darkTheme = darkTheme,
@@ -2165,10 +2210,10 @@ fun SettingsScreen(
                         Box(
                             modifier = Modifier
                                 .weight(1f)
+                                .heightIn(min = 48.dp)
                                 .clip(CircleShape)
                                 .background(optionBg)
-                                .bouncyClickable(pressedScale = 0.92f) { onSelectTheme(mode) }
-                                .padding(vertical = 10.dp),
+                                .bouncyClickable(pressedScale = 0.92f) { onSelectTheme(mode) },
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
@@ -2280,9 +2325,9 @@ fun SettingsScreen(
                 )
                 Text(
                     text = when (gateEnabled) {
-                        null -> if (gateError != null) "当前状态：读取失败（$gateError）" else "当前状态：读取中…"
-                        true -> "当前状态：已启用"
-                        false -> "当前状态：已关闭"
+                        null -> if (gateError != null) "读取失败" else "读取中…"
+                        true -> "已启用"
+                        false -> "已关闭"
                     },
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -2292,15 +2337,29 @@ fun SettingsScreen(
                         MaterialTheme.colorScheme.onSurfaceVariant
                     },
                 )
+                var pendingGateNext by remember { mutableStateOf<Boolean?>(null) }
+                pendingGateNext?.let { next ->
+                    AnimatedAlertDialog(
+                        title = if (next) "启用开屏视频？" else "关闭开屏视频？",
+                        text = if (next) "访客刷新首页后会看到开屏视频。" else "访客刷新首页后将直接进入主页。",
+                        confirmText = if (next) "启用" else "关闭",
+                        confirmColor = if (next) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                        onConfirm = {
+                            pendingGateNext = null
+                            onToggleGate(next)
+                        },
+                        onDismiss = { pendingGateNext = null },
+                    )
+                }
                 InnerTonalPillButton(
                     text = when (gateEnabled) {
-                        null -> if (gateError != null) "读取失败，下拉刷新重试" else "读取中…"
+                        null -> if (gateError != null) "下拉重试" else "读取中…"
                         true -> "关闭开屏视频"
                         false -> "启用开屏视频"
                     },
                     enabled = gateEnabled != null,
                     busy = gateBusy,
-                    onClick = { gateEnabled?.let { onToggleGate(!it) } },
+                    onClick = { gateEnabled?.let { pendingGateNext = !it } },
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
@@ -2353,14 +2412,15 @@ fun SettingsScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .liquidGlass(backdrop, darkTheme, shape = AdminCardShape)
+                    .clip(AdminCardShape)
                     .bouncyClickable(pressedScale = 0.98f, tilt = true) { onOpenWebPreview() }
                     .padding(AdminSpacing.CardPadding),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("在线预览网页", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                    Text("在线预览", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
                     Text(
-                        "kotiya.kz.ci · 弹窗可拖动缩放",
+                        "kotiya.kz.ci",
                         fontSize = 13.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -2388,10 +2448,9 @@ fun SettingsScreen(
                     .padding(AdminSpacing.CardPadding),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                CardTitle("普通账号自动登录")
+                CardTitle("预览账号")
                 Text(
-                    "填网页普通账号，打开在线预览时自动登录该账号（与管理员登录并存）。" +
-                        "账号密码仅存本机 App 私有存储，不上传；留空保存即清除。",
+                    "打开预览时自动登录此普通账号。",
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -2505,9 +2564,24 @@ fun SettingsScreen(
             PrivacyCard(backdrop = backdrop, darkTheme = darkTheme)
             }
 
+            var pendingLogout by remember { mutableStateOf(false) }
+            if (pendingLogout) {
+                AnimatedAlertDialog(
+                    title = "退出登录？",
+                    text = "退出后需要重新输入管理员账号和密码。",
+                    confirmText = "退出",
+                    confirmColor = MaterialTheme.colorScheme.error,
+                    onConfirm = {
+                        pendingLogout = false
+                        onLogout()
+                    },
+                    onDismiss = { pendingLogout = false },
+                )
+            }
+
             StaggerEntrance(10) {
             LiquidGlassButton(
-                onClick = onLogout,
+                onClick = { pendingLogout = true },
                 backdrop = backdrop,
                 darkTheme = darkTheme,
                 tint = MaterialTheme.colorScheme.error,
@@ -2844,24 +2918,37 @@ private fun AllUsersCard(
                                     busyPermissionKey = busyPermissionKey,
                                     onSetPermission = onSetPermission,
                                 )
+                                var pendingReverify by remember(account.account) { mutableStateOf(false) }
+                                if (pendingReverify) {
+                                    AnimatedAlertDialog(
+                                        title = "重新验证学习图案？",
+                                        text = "${account.name} 下次进入学习区时需要重新绘制解锁图案。",
+                                        confirmText = "确认",
+                                        onConfirm = {
+                                            pendingReverify = false
+                                            onRequireReverify(account)
+                                        },
+                                        onDismiss = { pendingReverify = false },
+                                    )
+                                }
                                 Row(
                                     modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
                                     InnerTonalPillButton(
-                                        text = "要求再次验证学习图案",
-                                        onClick = { onRequireReverify(account) },
+                                        text = "重置学习验证",
+                                        onClick = { pendingReverify = true },
                                     )
                                     Text(
                                         text = when {
-                                            account.isAdmin -> "管理员默认全部权限，不用开关。"
-                                            !account.permissionsDeployed ->
-                                                "权限还没接上：先跑新版 admin-users.sql。"
-                                            else -> "开关即时保存。"
+                                            account.isAdmin -> "管理员拥有全部权限"
+                                            !account.permissionsDeployed -> "权限服务暂未就绪"
+                                            else -> "即时生效"
                                         },
                                         fontSize = 12.sp,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.weight(1f),
                                     )
                                 }
                                 // 删除用户：管理员不可删（不给按钮）；普通用户红色按钮 + 二次确认
@@ -3045,32 +3132,27 @@ private fun ExportCard(
             .padding(AdminSpacing.CardPadding),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        CardTitle("数据导出")
-        Text(
-            "生成 .csv 文件后用系统分享以附件发到文件/聊天/邮箱。留言导出的是已加载的最近 200 条。",
-            fontSize = 12.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        CardTitle("导出 CSV")
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             InnerTonalPillButton(
-                text = "留言 CSV",
+                text = "留言",
                 leadingIcon = Icons.Filled.Share,
                 enabled = messageCount > 0,
                 onClick = onExportMessages,
                 modifier = Modifier.weight(1f),
             )
             InnerTonalPillButton(
-                text = "用户 CSV",
+                text = "用户",
                 leadingIcon = Icons.Filled.Share,
                 enabled = userCount > 0,
                 onClick = onExportUsers,
                 modifier = Modifier.weight(1f),
             )
             InnerTonalPillButton(
-                text = "日志 CSV",
+                text = "日志",
                 leadingIcon = Icons.Filled.Share,
                 enabled = logCount > 0,
                 onClick = onExportOperationLog,
@@ -3414,16 +3496,22 @@ private fun PrivacySection(title: String, body: String) {
 private fun AccountFilesDetail(account: SiteAccount, driveFiles: List<DriveFile>) {
     var visibleCount by rememberSaveable(account.account) { mutableStateOf(20) }
     var showUnowned by rememberSaveable(account.account) { mutableStateOf(false) }
-    val keys = listOf(account.name, account.account)
-        .map { it.trim().lowercase() }.filter { it.isNotBlank() }
-    val ownFiles = remember(driveFiles, account.name, account.account) {
+    val keys = remember(account.uid, account.name, account.account) {
+        listOf(account.uid, account.account, account.name)
+            .map { it.trim().lowercase() }
+            .filter { it.isNotBlank() }
+            .distinct()
+    }
+    val ownFiles = remember(driveFiles, keys) {
         driveFiles.filter { file ->
-            val path = file.path.lowercase()
-            keys.any { key -> path.split('/').any { it == key } || file.name.lowercase().startsWith(key) }
+            val parts = file.path.lowercase().split('/')
+            val base = file.name.lowercase()
+            keys.any { key -> parts.any { it == key } || base.startsWith("$key.") }
         }
     }
-    val unownedFiles = remember(driveFiles, ownFiles) {
-        driveFiles.filterNot { it in ownFiles }
+    val ownPaths = remember(ownFiles) { ownFiles.map { "${it.bucket}:${it.path}" }.toSet() }
+    val unownedFiles = remember(driveFiles, ownPaths) {
+        driveFiles.filterNot { "${it.bucket}:${it.path}" in ownPaths }
     }
     Column(
         modifier = Modifier
@@ -3610,9 +3698,8 @@ private fun AccountAvatarImage(
         if (bitmap != null) return@LaunchedEffect
         if (AvatarCache.recentlyFailed(cacheKey)) return@LaunchedEffect
         val loaded = avatarDownloadSemaphore.withPermit { withContext(Dispatchers.IO) {
-            runCatching {
+            try {
                 val encoded = URLEncoder.encode("$name.jpg", "UTF-8").replace("+", "%20")
-                // 头像已切 assets 公开桶；迁移期旧头像还在 drive，逐个试
                 val urls = listOf(
                     "https://zfiadjblxybzfgqmdsby.supabase.co" +
                         "/storage/v1/object/public/assets/avatars/$encoded",
@@ -3622,33 +3709,39 @@ private fun AccountAvatarImage(
                 var result: androidx.compose.ui.graphics.ImageBitmap? = null
                 for (url in urls) {
                     if (result != null) break
-                    result = runCatching {
+                    result = try {
                         val connection = URL(url).openConnection() as HttpURLConnection
                         connection.connectTimeout = 10_000
                         connection.readTimeout = 10_000
                         try {
-                            if (connection.responseCode !in 200..299) return@runCatching null
-                            // 头像只显示小尺寸（列表 40dp/详情 56dp）：限量读 + 采样解码
-                            // （列表 128px、详情 256px），防大图 OOM，也减轻列表解码量
-                            // 头像正常压缩后远小于 1MB；列表多头像并发加载，
-                            // 上限收紧到 1MB 防多份大图字节同时占内存
-                            val bytes = connection.inputStream.use {
-                                readBytesLimited(it, 1 * 1024 * 1024)
+                            if (connection.responseCode !in 200..299) null
+                            else {
+                                val bytes = connection.inputStream.use {
+                                    readBytesLimited(it, 1 * 1024 * 1024)
+                                }
+                                bytes?.let {
+                                    decodeSampledBitmap(
+                                        it,
+                                        maxWidth = sampleMaxPx,
+                                        maxHeight = sampleMaxPx,
+                                    )
+                                }?.asImageBitmap()
                             }
-                            bytes?.let {
-                                decodeSampledBitmap(
-                                    it,
-                                    maxWidth = sampleMaxPx,
-                                    maxHeight = sampleMaxPx,
-                                )
-                            }?.asImageBitmap()
                         } finally {
                             connection.disconnect()
                         }
-                    }.getOrNull()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        null
+                    }
                 }
                 result
-            }.getOrNull()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
         } }
         // 切页/退出后不再写状态（旧版 runCatching 吞取消，请求跑满超时）
         if (!isActive) return@LaunchedEffect
@@ -4351,8 +4444,7 @@ fun DriveScreen(
             confirmColor = MaterialTheme.colorScheme.error,
             onConfirm = {
                 pendingBatchDelete = false
-                // 只删普通文件里选中且未在删除中的（选择对账已剔除不可见项，这里兜底）
-                val targets = normalFiles.filter {
+                val targets = selectableFiles.filter {
                     it.path in selectedPaths && it.path !in deletingPaths
                 }
                 if (targets.isEmpty()) {
@@ -4647,24 +4739,24 @@ private fun DriveFilePreviewDialog(
     onResolveFileUrl: suspend (DriveFile) -> String,
     onDismiss: () -> Unit,
 ) {
-    var loading by remember(file.path) { mutableStateOf(true) }
-    var error by remember(file.path) { mutableStateOf<String?>(null) }
-    var bitmap by remember(file.path) {
+    var retryTick by remember(file.bucket, file.path) { mutableStateOf(0) }
+    var loading by remember(file.bucket, file.path) { mutableStateOf(true) }
+    var error by remember(file.bucket, file.path) { mutableStateOf<String?>(null) }
+    var bitmap by remember(file.bucket, file.path) {
         mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null)
     }
-    var textContent by remember(file.path) { mutableStateOf<String?>(null) }
-    var truncated by remember(file.path) { mutableStateOf(false) }
+    var textContent by remember(file.bucket, file.path) { mutableStateOf<String?>(null) }
+    var truncated by remember(file.bucket, file.path) { mutableStateOf(false) }
 
-    LaunchedEffect(file.path) {
+    LaunchedEffect(file.bucket, file.path, retryTick) {
         loading = true
         error = null
         val kind = file.previewKind
         if (kind == PreviewKind.IMAGE && file.sizeBytes > 12L * 1024 * 1024) {
-            error = "图片太大了（${file.formattedSize}），不在 App 内预览，避免爆内存。"
+            error = "图片超过 12MB，暂不支持预览"
             loading = false
             return@LaunchedEffect
         }
-        // 先现签读取地址（drive 私有桶签名 URL / assets 直链），再读内容
         val readUrl = try {
             onResolveFileUrl(file)
         } catch (e: CancellationException) {
@@ -4672,13 +4764,13 @@ private fun DriveFilePreviewDialog(
         } catch (e: Exception) {
             ""
         }
-        if (readUrl.isBlank()) {
-            error = "读取地址获取失败"
+        if (readUrl.isBlank() || !readUrl.startsWith("https://", ignoreCase = true)) {
+            error = "无法获取预览地址，请重试"
             loading = false
             return@LaunchedEffect
         }
         val result = withContext(Dispatchers.IO) {
-            runCatching {
+            try {
                 val connection = URL(readUrl).openConnection() as HttpURLConnection
                 connection.connectTimeout = 15_000
                 connection.readTimeout = 15_000
@@ -4687,17 +4779,15 @@ private fun DriveFilePreviewDialog(
                     if (code !in 200..299) error("读取失败（$code）")
                     when (kind) {
                         PreviewKind.IMAGE -> {
-                            // 限量读（服务端实际大小可能与列表记录不符）+
-                            // 按预览显示尺寸采样解码，防大图原尺寸解码 OOM
                             val bytes = connection.inputStream.use {
                                 readBytesLimited(it, 12 * 1024 * 1024)
-                            } ?: error("图片太大了，不在 App 内预览，避免爆内存。")
+                            } ?: error("图片超过 12MB，暂不支持预览")
                             val decoded = decodeSampledBitmap(
                                 bytes,
                                 maxWidth = 2048,
                                 maxHeight = 2048,
                             ) ?: error("图片解码失败")
-                            decoded.asImageBitmap() to null
+                            Result.success(decoded.asImageBitmap() to null)
                         }
                         PreviewKind.TEXT -> {
                             val limit = 256 * 1024
@@ -4711,20 +4801,28 @@ private fun DriveFilePreviewDialog(
                                 }
                                 buffer.copyOf(offset)
                             }
-                            null to bytes
+                            Result.success(null to bytes)
                         }
-                        null -> error("这个文件类型不支持预览")
+                        null -> error("此文件不支持预览")
                     }
                 } finally {
                     connection.disconnect()
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Result.failure(e)
             }
         }
         result.onSuccess { (image, bytes) ->
             bitmap = image
             if (bytes != null) {
                 truncated = bytes.size > 256 * 1024
-                textContent = String(bytes.copyOf(minOf(bytes.size, 256 * 1024)), Charsets.UTF_8)
+                textContent = if (truncated) {
+                    String(bytes.copyOf(256 * 1024), Charsets.UTF_8)
+                } else {
+                    String(bytes, Charsets.UTF_8)
+                }
             }
         }.onFailure { e ->
             error = e.message ?: "预览失败"
@@ -4795,11 +4893,18 @@ private fun DriveFilePreviewDialog(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    error != null -> Text(
-                        error ?: "预览失败",
-                        fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.error,
-                    )
+                    error != null -> Column(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            error ?: "预览失败",
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                        BounceTextButton(onClick = { retryTick++ }) {
+                            Text("重试")
+                        }
+                    }
                     bitmap != null -> Image(
                         // 上面已判非空；用局部快照避免 !!（状态被并发改写也不 NPE）
                         bitmap = bitmap ?: androidx.compose.ui.graphics.ImageBitmap(1, 1),
@@ -4823,7 +4928,7 @@ private fun DriveFilePreviewDialog(
                                 ),
                             contentPadding = PaddingValues(14.dp),
                         ) {
-                            itemsIndexed(textChunks) { _, chunk ->
+                            itemsIndexed(textChunks, key = { idx, _ -> idx }) { _, chunk ->
                                 SelectionContainer {
                                     Text(
                                         chunk,
@@ -4834,16 +4939,9 @@ private fun DriveFilePreviewDialog(
                                 }
                             }
                         }
-                        if ((textContent?.length ?: 0) > 4000) {
-                            Text(
-                                "大文本已分块滚动显示，长按可逐块复制；整份复制请下载文件。",
-                                fontSize = 11.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
                         if (truncated) {
                             Text(
-                                "文件较大，只显示前 256KB。",
+                                "仅显示前 256KB",
                                 fontSize = 11.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )

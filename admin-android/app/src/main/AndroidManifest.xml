@@ -12,7 +12,7 @@
          备份过去也解不开；管理后台无需要备份的用户数据，直接关备份最稳妥 -->
     <application android:label="kotiya 管理" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher_round"
         android:allowBackup="false"
-        android:appCategory="game" android:theme="@android:style/Theme.Material.NoActionBar" android:usesCleartextTraffic="false">
+        android:theme="@android:style/Theme.Material.NoActionBar" android:usesCleartextTraffic="false">
         <activity android:name=".MainActivity" android:exported="true"
             android:launchMode="singleTop"
             android:resizeableActivity="true"

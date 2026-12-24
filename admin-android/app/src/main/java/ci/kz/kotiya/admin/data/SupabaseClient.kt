@@ -7,10 +7,16 @@ import android.security.keystore.KeyProperties
 import android.util.Base64 as AndroidBase64
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.File
 import java.io.IOException
 import java.io.Reader
 import java.net.HttpURLConnection
@@ -75,6 +81,37 @@ private fun readTextLimited(reader: Reader, limit: Int, truncate: Boolean = fals
  */
 class AdminPrefs(context: Context) {
     private val prefs = context.getSharedPreferences("admin", Context.MODE_PRIVATE)
+    private val cacheDir = File(context.filesDir, "admin-cache").apply { mkdirs() }
+
+    private fun cacheFile(key: String): File = File(cacheDir, "$key.json")
+
+    private fun readCache(key: String): String? {
+        val file = cacheFile(key)
+        if (file.isFile) {
+            return runCatching { file.readText(Charsets.UTF_8) }.getOrNull()
+        }
+        // 兼容迁移旧 SharedPreferences 缓存并清除旧大字段
+        val legacy = prefs.getString(key, null) ?: return null
+        writeCache(key, legacy)
+        prefs.edit().remove(key).apply()
+        return legacy
+    }
+
+    private fun writeCache(key: String, value: String?) {
+        val file = cacheFile(key)
+        if (value.isNullOrBlank()) {
+            runCatching { file.delete() }
+            return
+        }
+        runCatching {
+            val tmp = File(cacheDir, "$key.tmp")
+            tmp.writeText(value, Charsets.UTF_8)
+            if (!tmp.renameTo(file)) {
+                file.writeText(value, Charsets.UTF_8)
+                tmp.delete()
+            }
+        }
+    }
 
     /** 当前会话代次（进程内共享，多实例一致）。 */
     fun currentSessionGeneration(): Long = sessionGeneration.get()
@@ -170,6 +207,7 @@ class AdminPrefs(context: Context) {
      */
     fun clearSession(): Long {
         val next = sessionGeneration.incrementAndGet()
+        clearPageCache()
         prefs.edit().remove("token").remove("refresh_token").remove("expires_at")
             .remove("cache_drive").remove("cache_anki").remove("cache_trash")
             .remove("cache_assets").remove("cache_accounts").remove("cache_users")
@@ -231,34 +269,34 @@ class AdminPrefs(context: Context) {
         get() = prefs.getString("widget_updated_at", "") ?: ""
         set(value) { prefs.edit().putString("widget_updated_at", value).apply() }
 
-    // ---- 进页缓存秒开：上次成功的网盘/用户列表，进页先显示、后台刷新 ----
-    // 只存文件元数据与账号名单（无 token/密码），退出登录时一并清掉。
+    // ---- 进页缓存秒开：独立文件存储，避免大列表 JSON 拖慢 SharedPreferences ----
 
     var cachedDriveJson: String?
-        get() = prefs.getString("cache_drive", null)
-        set(value) { prefs.edit().putString("cache_drive", value).apply() }
+        get() = readCache("cache_drive")
+        set(value) { writeCache("cache_drive", value) }
 
     var cachedAnkiJson: String?
-        get() = prefs.getString("cache_anki", null)
-        set(value) { prefs.edit().putString("cache_anki", value).apply() }
+        get() = readCache("cache_anki")
+        set(value) { writeCache("cache_anki", value) }
 
     var cachedTrashJson: String?
-        get() = prefs.getString("cache_trash", null)
-        set(value) { prefs.edit().putString("cache_trash", value).apply() }
+        get() = readCache("cache_trash")
+        set(value) { writeCache("cache_trash", value) }
 
     var cachedAssetsJson: String?
-        get() = prefs.getString("cache_assets", null)
-        set(value) { prefs.edit().putString("cache_assets", value).apply() }
+        get() = readCache("cache_assets")
+        set(value) { writeCache("cache_assets", value) }
 
     var cachedAccountsJson: String?
-        get() = prefs.getString("cache_accounts", null)
-        set(value) { prefs.edit().putString("cache_accounts", value).apply() }
+        get() = readCache("cache_accounts")
+        set(value) { writeCache("cache_accounts", value) }
 
     var cachedUsersJson: String?
-        get() = prefs.getString("cache_users", null)
-        set(value) { prefs.edit().putString("cache_users", value).apply() }
+        get() = readCache("cache_users")
+        set(value) { writeCache("cache_users", value) }
 
     fun clearPageCache() {
+        runCatching { cacheDir.listFiles()?.forEach { it.delete() } }
         prefs.edit()
             .remove("cache_drive").remove("cache_anki").remove("cache_trash")
             .remove("cache_assets").remove("cache_accounts").remove("cache_users")
@@ -452,8 +490,16 @@ class SupabaseClient(private val prefs: AdminPrefs) {
         }
         if (useAuth && first.first == 401 && prefs.refreshToken != null) {
             when (refreshSession(staleToken = usedToken)) {
-                RefreshOutcome.SUCCESS ->
+                RefreshOutcome.SUCCESS -> {
+                    if (generation != prefs.currentSessionGeneration()) {
+                        return Triple(
+                            401,
+                            """{"code":"session_expired","message":"登录已过期，请重新登录"}""",
+                            emptyMap(),
+                        )
+                    }
                     return requestOnce(path, method, body, useAuth, prefer)
+                }
                 RefreshOutcome.UNAVAILABLE ->
                     return Triple(-1, "网络暂时失败，登录状态已保留，请稍后重试", emptyMap())
                 RefreshOutcome.REJECTED -> Unit // 原样回 401，上层走重新登录
@@ -887,18 +933,16 @@ class SupabaseClient(private val prefs: AdminPrefs) {
     // ---- drive 私有化：签名 URL 读取、<user_id>/files|anki/ 双路径兼容、
     //      删除先移 trash/、gate/头像切 assets 公开桶（兼容旧 drive 地址） ----
 
-    /** 单次 list 原始结果：文件 + 文件夹名（双路径遍历靠文件夹名找用户目录）。 */
+    /** 单次 list 原始结果：文件 + 文件夹名，分页拉满（不再在 1000 项处静默截断）。 */
     private suspend fun listStorageEntries(
         bucket: String,
         prefix: String,
-        limit: Int = 100,
+        limit: Int = 1000,
     ): ApiResult<Pair<List<DriveFile>, List<String>>> {
-        // 分页拉完（上限 1000 项）：旧版只拉第一页 100 项，根目录超量时
-        // 后面的用户目录整片漏掉且无提示
         val allFiles = mutableListOf<DriveFile>()
         val allFolders = mutableListOf<String>()
         var offset = 0
-        while (offset < 1000) {
+        while (true) {
             val payload = JSONObject()
                 .put("prefix", prefix)
                 .put("limit", limit)
@@ -921,8 +965,9 @@ class SupabaseClient(private val prefs: AdminPrefs) {
                     }
                     allFiles += page.first
                     allFolders += page.second
-                    if (page.first.size + page.second.size < limit) break
-                    offset += limit
+                    val pageCount = page.first.size + page.second.size
+                    if (pageCount < limit) break
+                    offset += pageCount
                 }
                 else -> return ApiResult.Error("网盘列表加载失败（$code）", code)
             }
@@ -930,98 +975,136 @@ class SupabaseClient(private val prefs: AdminPrefs) {
         return ApiResult.Success(allFiles to allFolders)
     }
 
-    /** 根目录下的用户目录（排除旧结构 anki/avatars/trash 与新结构保留名）。 */
-    private suspend fun listUserFolders(): ApiResult<List<String>> =
-        when (val res = listStorageEntries("drive", "")) {
-            is ApiResult.Success -> ApiResult.Success(
-                res.data.second.filterNot {
-                    it in setOf("anki", "avatars", "trash", "files", "assets")
-                },
-            )
+    /** 递归列出某前缀下全部文件（深度封顶防环），覆盖 <uid>/anki/media/ 等嵌套目录。 */
+    private suspend fun listStorageRecursive(
+        bucket: String,
+        prefix: String,
+        depth: Int = 0,
+        maxDepth: Int = 4,
+    ): ApiResult<List<DriveFile>> {
+        val entries = when (val res = listStorageEntries(bucket, prefix)) {
+            is ApiResult.Success -> res.data
+            ApiResult.Unauthorized -> return ApiResult.Unauthorized
+            is ApiResult.Error -> return res
+        }
+        val out = entries.first.toMutableList()
+        if (depth < maxDepth) {
+            for (folder in entries.second) {
+                when (val sub = listStorageRecursive(bucket, "$prefix$folder/", depth + 1, maxDepth)) {
+                    is ApiResult.Success -> out += sub.data
+                    ApiResult.Unauthorized -> return ApiResult.Unauthorized
+                    is ApiResult.Error -> return sub
+                }
+            }
+        }
+        return ApiResult.Success(out)
+    }
+
+    data class DriveSnapshot(
+        val driveFiles: List<DriveFile>,
+        val ankiFiles: List<DriveFile>,
+        val trashFiles: List<DriveFile>,
+        val assetFiles: List<DriveFile>,
+        val accounts: List<SiteAccount>,
+    )
+
+    /** 一次拉齐网盘全部区域：drive 根目录只列一次，子目录受限并发拉取。 */
+    suspend fun loadDriveSnapshot(): ApiResult<DriveSnapshot> = coroutineScope {
+        val rootDeferred = async { listStorageEntries("drive", "") }
+        val assetsDeferred = async { listAssetFiles() }
+        val accountsDeferred = async { listAccounts() }
+
+        val root = when (val res = rootDeferred.await()) {
+            is ApiResult.Success -> res.data
+            ApiResult.Unauthorized -> return@coroutineScope ApiResult.Unauthorized
+            is ApiResult.Error -> return@coroutineScope res
+        }
+
+        val sem = Semaphore(6)
+        val userFolders = root.second.filterNot {
+            it in setOf("anki", "avatars", "trash", "files", "assets")
+        }
+        val knownSubPrefixes = buildList {
+            if ("anki" in root.second) add("anki/")
+            if ("trash" in root.second) add("trash/")
+            if ("files" in root.second) add("files/")
+            if ("avatars" in root.second) add("avatars/")
+            for (folder in userFolders) {
+                add("$folder/")
+            }
+        }
+
+        val subResults = knownSubPrefixes.map { prefix ->
+            async {
+                sem.withPermit {
+                    listStorageRecursive("drive", prefix)
+                }
+            }
+        }.awaitAll()
+
+        val allDrive = root.first.toMutableList()
+        for (res in subResults) {
+            when (res) {
+                is ApiResult.Success -> allDrive += res.data
+                ApiResult.Unauthorized -> return@coroutineScope ApiResult.Unauthorized
+                is ApiResult.Error -> return@coroutineScope res
+            }
+        }
+
+        val assets = when (val res = assetsDeferred.await()) {
+            is ApiResult.Success -> res.data
+            ApiResult.Unauthorized -> return@coroutineScope ApiResult.Unauthorized
+            is ApiResult.Error -> return@coroutineScope res
+        }
+        val accounts = when (val res = accountsDeferred.await()) {
+            is ApiResult.Success -> res.data
+            ApiResult.Unauthorized -> return@coroutineScope ApiResult.Unauthorized
+            is ApiResult.Error -> return@coroutineScope res
+        }
+
+        val deduped = allDrive
+            .filterNot { it.name == ".emptyFolderPlaceholder" }
+            .distinctBy { it.path }
+            .sortedByDescending { it.updatedAt }
+
+        val trash = deduped.filter { it.isTrash }
+        val anki = deduped.filter { !it.isTrash && (it.path.startsWith("anki/") || it.path.contains("/anki/")) }
+        val normal = deduped.filterNot { it.isTrash || it.path.startsWith("anki/") || it.path.contains("/anki/") }
+
+        ApiResult.Success(
+            DriveSnapshot(
+                driveFiles = normal,
+                ankiFiles = anki,
+                trashFiles = trash,
+                assetFiles = assets,
+                accounts = accounts,
+            ),
+        )
+    }
+
+    /** 网盘普通文件（兼容单调入口）。 */
+    suspend fun listDriveFiles(): ApiResult<List<DriveFile>> =
+        when (val res = loadDriveSnapshot()) {
+            is ApiResult.Success -> ApiResult.Success(res.data.driveFiles)
             ApiResult.Unauthorized -> ApiResult.Unauthorized
             is ApiResult.Error -> res
         }
 
-    /**
-     * 网盘普通文件（双路径兼容）：旧根目录文件 + 每个 <user_id>/files/ 下的文件，
-     * 按完整 path 去重、更新时间倒序。旧 gate 视频仍在根目录时照常列出（受保护）。
-     */
-    suspend fun listDriveFiles(): ApiResult<List<DriveFile>> {
-        val root = when (val res = listStorageEntries("drive", "")) {
-            is ApiResult.Success -> res.data
-            ApiResult.Unauthorized -> return ApiResult.Unauthorized
-            is ApiResult.Error -> return res
+    /** 学习同步包（兼容单调入口）。 */
+    suspend fun listAnkiFiles(): ApiResult<List<DriveFile>> =
+        when (val res = loadDriveSnapshot()) {
+            is ApiResult.Success -> ApiResult.Success(res.data.ankiFiles)
+            ApiResult.Unauthorized -> ApiResult.Unauthorized
+            is ApiResult.Error -> res
         }
-        val files = root.first.toMutableList()
-        val userFolders = root.second.filterNot {
-            it in setOf("anki", "avatars", "trash", "files", "assets")
-        }
-        for (folder in userFolders) {
-            when (val res = listStorageEntries("drive", "$folder/files/")) {
-                is ApiResult.Success -> files += res.data.first
-                ApiResult.Unauthorized -> return ApiResult.Unauthorized
-                // 子目录读失败不再静默吞掉伪装成完整列表：整表报错，
-                // 上层保留旧数据并提示，避免把加载失败看成文件没了。
-                // （目录不存在时 Storage list 返回空成功，不会走到这里。）
-                is ApiResult.Error -> return res
-            }
-        }
-        return ApiResult.Success(
-            files.distinctBy { it.path }.sortedByDescending { it.updatedAt },
-        )
-    }
 
-    /** 学习同步包（双路径）：旧 anki/ + 每个 <user_id>/anki/，只看不删。 */
-    suspend fun listAnkiFiles(): ApiResult<List<DriveFile>> {
-        val files = mutableListOf<DriveFile>()
-        when (val res = listStorageEntries("drive", "anki/")) {
-            is ApiResult.Success -> files += res.data.first
-            ApiResult.Unauthorized -> return ApiResult.Unauthorized
-            // 目录不存在时 list 返回空成功；真错误不吞，防伪装空同步包
-            is ApiResult.Error -> return res
+    /** 回收站（兼容单调入口）。 */
+    suspend fun listTrashFiles(): ApiResult<List<DriveFile>> =
+        when (val res = loadDriveSnapshot()) {
+            is ApiResult.Success -> ApiResult.Success(res.data.trashFiles)
+            ApiResult.Unauthorized -> ApiResult.Unauthorized
+            is ApiResult.Error -> res
         }
-        val userFolders = when (val res = listUserFolders()) {
-            is ApiResult.Success -> res.data
-            ApiResult.Unauthorized -> return ApiResult.Unauthorized
-            is ApiResult.Error -> return res
-        }
-        for (folder in userFolders) {
-            when (val res = listStorageEntries("drive", "$folder/anki/")) {
-                is ApiResult.Success -> files += res.data.first
-                ApiResult.Unauthorized -> return ApiResult.Unauthorized
-                is ApiResult.Error -> return res
-            }
-        }
-        return ApiResult.Success(
-            files.distinctBy { it.path }.sortedByDescending { it.updatedAt },
-        )
-    }
-
-    /** 回收站（双路径）：trash/ + 每个 <user_id>/trash/，手动清理入口的数据源。 */
-    suspend fun listTrashFiles(): ApiResult<List<DriveFile>> {
-        val files = mutableListOf<DriveFile>()
-        when (val res = listStorageEntries("drive", "trash/")) {
-            is ApiResult.Success -> files += res.data.first
-            ApiResult.Unauthorized -> return ApiResult.Unauthorized
-            // 回收站目录还没建时 list 返回空成功；真错误不吞
-            is ApiResult.Error -> return res
-        }
-        val userFolders = when (val res = listUserFolders()) {
-            is ApiResult.Success -> res.data
-            ApiResult.Unauthorized -> return ApiResult.Unauthorized
-            is ApiResult.Error -> return res
-        }
-        for (folder in userFolders) {
-            when (val res = listStorageEntries("drive", "$folder/trash/")) {
-                is ApiResult.Success -> files += res.data.first
-                ApiResult.Unauthorized -> return ApiResult.Unauthorized
-                is ApiResult.Error -> return res
-            }
-        }
-        return ApiResult.Success(
-            files.distinctBy { it.path }.sortedByDescending { it.updatedAt },
-        )
-    }
 
     /**
      * assets 公开桶系统文件（gate 视频等）：读失败原样报错，
@@ -1113,7 +1196,7 @@ class SupabaseClient(private val prefs: AdminPrefs) {
                 else "$BASE_URL/storage/v1$signed"
             }
         }
-        return "$BASE_URL/storage/v1/object/public/drive/$encodedPath"
+        return ""
     }
 
     private fun encodePathSegment(name: String): String =
@@ -1204,17 +1287,10 @@ class SupabaseClient(private val prefs: AdminPrefs) {
                 ApiResult.Error("全部用户解析失败", code)
             }
             code == 404 || errCode == "PGRST202" ->
-                ApiResult.Error(
-                    "全部用户还没接上：先在 Supabase 跑配套的 admin-users.sql，再点刷新" +
-                        errorSuffix(code, out),
-                    code,
-                )
+                ApiResult.Error("用户服务暂未就绪，请稍后再试", code)
             code == 403 || errCode == "42501" ->
-                ApiResult.Error(
-                    "服务端拒绝：当前登录的不是管理员账号，看不到全部用户" + errorSuffix(code, out),
-                    code,
-                )
-            else -> ApiResult.Error("全部用户加载失败" + errorSuffix(code, out), code)
+                ApiResult.Error("当前账号不是管理员", code)
+            else -> ApiResult.Error("用户列表加载失败（$code）", code)
         }
     }
 
@@ -1242,17 +1318,15 @@ class SupabaseClient(private val prefs: AdminPrefs) {
             code == 401 -> ApiResult.Unauthorized
             code in 200..299 -> ApiResult.Success(Unit)
             code == 404 || errCode == "PGRST202" ->
-                ApiResult.Error("权限还没接上：先跑新版 admin-users.sql" + errorSuffix(code, out), code)
+                ApiResult.Error("权限服务暂未就绪，请稍后再试", code)
             code == 403 || errCode == "42501" ->
-                ApiResult.Error("服务端拒绝：当前登录的不是管理员账号" + errorSuffix(code, out), code)
-            else -> ApiResult.Error("权限保存失败" + errorSuffix(code, out), code)
+                ApiResult.Error("当前账号不是管理员", code)
+            else -> ApiResult.Error("权限保存失败（$code）", code)
         }
     }
 
     /**
-     * 删除普通用户：服务端函数 admin_delete_user（配套 delete-user.sql，
-     * 与网页后台一致）。服务端再校验调用者是管理员且目标不是管理员；
-     * SQL 没跑时 404/PGRST202，明说还没接上。
+     * 删除普通用户：服务端函数 admin_delete_user。
      */
     suspend fun deleteUser(account: String): ApiResult<Unit> {
         if (account.isBlank()) return ApiResult.Error("账号不能为空")
@@ -1268,10 +1342,10 @@ class SupabaseClient(private val prefs: AdminPrefs) {
             code == 401 -> ApiResult.Unauthorized
             code in 200..299 -> ApiResult.Success(Unit)
             code == 404 || errCode == "PGRST202" ->
-                ApiResult.Error("删除用户还没接上：先跑 delete-user.sql" + errorSuffix(code, out), code)
+                ApiResult.Error("删除用户暂不可用，请稍后再试", code)
             code == 403 || errCode == "42501" ->
-                ApiResult.Error("服务端拒绝：当前登录的不是管理员账号" + errorSuffix(code, out), code)
-            else -> ApiResult.Error("删除用户失败" + errorSuffix(code, out), code)
+                ApiResult.Error("当前账号不是管理员", code)
+            else -> ApiResult.Error("删除用户失败（$code）", code)
         }
     }
 
@@ -1392,17 +1466,22 @@ class SupabaseClient(private val prefs: AdminPrefs) {
             code == 401 -> ApiResult.Unauthorized
             code in 200..299 -> runCatchingRethrowCancellation {
                 val arr = org.json.JSONArray(out)
-                ApiResult.Success(List(arr.length()) { i ->
-                    val o = arr.getJSONObject(i)
-                    ScheduledAnnouncement(
-                        id = o.optLong("id"),
-                        text = o.optString("text"),
-                        publishAtMillis = java.time.Instant.parse(o.optString("publish_at")).toEpochMilli(),
-                        status = o.optString("status", "pending"),
-                    )
+                ApiResult.Success(buildList {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val at = parseIsoInstantMillis(o.optString("publish_at", "")) ?: continue
+                        add(
+                            ScheduledAnnouncement(
+                                id = o.optLong("id"),
+                                text = o.optString("text"),
+                                publishAtMillis = at,
+                                status = o.optString("status", "pending"),
+                            ),
+                        )
+                    }
                 })
-            }.getOrElse { ApiResult.Error("定时公告解析失败", code) }
-            else -> ApiResult.Error("定时公告读取失败（$code）", code)
+            }.getOrElse { ApiResult.Error("定时列表加载失败", code) }
+            else -> ApiResult.Error("定时列表加载失败（$code）", code)
         }
     }
 
@@ -1420,19 +1499,25 @@ class SupabaseClient(private val prefs: AdminPrefs) {
             code in 200..299 -> ApiResult.Success(
                 runCatching { org.json.JSONArray(out).getJSONObject(0).optLong("id") }.getOrDefault(0L)
             )
-            else -> ApiResult.Error("定时公告保存失败（$code）", code)
+            else -> ApiResult.Error("定时保存失败（$code）", code)
         }
     }
 
     suspend fun cancelScheduledAnnouncement(id: Long): ApiResult<Unit> {
-        val (code, _) = request(
+        val (code, out) = request(
             path = "/rest/v1/scheduled_announcements?id=eq.$id&status=eq.pending",
             method = "PATCH", body = JSONObject().put("status", "cancelled"),
             useAuth = true, prefer = "return=representation",
         )
         return when {
             code == 401 -> ApiResult.Unauthorized
-            code in 200..299 -> ApiResult.Success(Unit)
+            code in 200..299 -> {
+                val updated = runCatchingRethrowCancellation {
+                    org.json.JSONArray(out).length()
+                }.getOrDefault(0)
+                if (updated > 0) ApiResult.Success(Unit)
+                else ApiResult.Error("这条定时已发布或已取消", code)
+            }
             else -> ApiResult.Error("取消定时失败（$code）", code)
         }
     }

@@ -15,8 +15,8 @@ android {
         applicationId = "ci.kz.kotiya.admin"
         minSdk = 26
         targetSdk = 37
-        versionCode = 63
-        versionName = "2.8.16"
+        versionCode = 64
+        versionName = "2.9.0"
     }
 
     buildTypes {

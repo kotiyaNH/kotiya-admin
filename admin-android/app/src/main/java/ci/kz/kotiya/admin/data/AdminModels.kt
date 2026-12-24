@@ -2,10 +2,13 @@ package ci.kz.kotiya.admin.data
 
 import org.json.JSONArray
 import org.json.JSONObject
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.Instant
+import java.time.LocalDateTime
+import java.time.OffsetDateTime
+import java.time.ZoneId
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 import java.util.Locale
-import java.util.TimeZone
 
 /** JSONObject.optString 对 JSON null 返回字面 "null"，先判 isNull 再取。 */
 private fun JSONObject.optStringOrEmpty(key: String, fallback: String = ""): String =
@@ -181,17 +184,22 @@ data class OperationLogEntry(
     val success: Boolean = true,
 ) {
     val formattedTime: String
-        get() = SimpleDateFormat("MM-dd HH:mm:ss", Locale.CHINA).format(Date(timeMillis))
+        get() = LOG_SHORT_FMT.format(Instant.ofEpochMilli(timeMillis).atZone(ZoneId.systemDefault()))
 
     val formattedFullTime: String
-        get() = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA).format(Date(timeMillis))
+        get() = LOG_FULL_FMT.format(Instant.ofEpochMilli(timeMillis).atZone(ZoneId.systemDefault()))
 }
+
+private val LOG_SHORT_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss", Locale.CHINA)
+private val LOG_FULL_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss", Locale.CHINA)
+private val ISO_DISPLAY_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.CHINA)
+private val DAY_KEY_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd", Locale.US)
 
 internal fun formatBytes(bytes: Long): String = when {
     bytes < 1024 -> "$bytes B"
-    bytes < 1024 * 1024 -> String.format("%.1f KB", bytes / 1024.0)
-    bytes < 1024L * 1024 * 1024 -> String.format("%.1f MB", bytes / (1024.0 * 1024))
-    else -> String.format("%.2f GB", bytes / (1024.0 * 1024 * 1024))
+    bytes < 1024 * 1024 -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
+    bytes < 1024L * 1024 * 1024 -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024))
+    else -> String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024 * 1024))
 }
 
 data class SiteAccount(
@@ -214,6 +222,8 @@ data class SiteAccount(
     val permDrive: Boolean? = null,
     val permDriveUpload: Boolean? = null,
     val permStudy: Boolean? = null,
+    /** 服务端用户 UID（id / user_id / uid 任一），用于精准归属 <uid>/files|anki/。 */
+    val uid: String = "",
 ) {
     val hasAvatar: Boolean
         get() = avatarUpdatedAt.isNotBlank()
@@ -430,6 +440,10 @@ object AdminDataParser {
                         permDrive = perm("perm_drive"),
                         permDriveUpload = perm("perm_drive_upload"),
                         permStudy = perm("perm_study"),
+                        uid = obj.optStringOrEmpty("id", "")
+                            .ifBlank { obj.optStringOrEmpty("user_id", "") }
+                            .ifBlank { obj.optStringOrEmpty("uid", "") }
+                            .trim(),
                     ),
                 )
             }
@@ -437,8 +451,8 @@ object AdminDataParser {
     }
 
     /**
-     * 注册名单与推断账号（头像/同步包）按名字合并：注册信息与权限以名单为准，
-     * 头像/同步包从推断补；名单里没有的推断账号保留在后面（可能是旧数据）。
+     * 注册名单与推断账号（头像/同步包）合并：优先按 uid，其次按名字；
+     * 注册信息与权限以名单为准。
      */
     fun mergeRegisteredAccounts(
         registered: List<SiteAccount>,
@@ -447,7 +461,9 @@ object AdminDataParser {
         if (registered.isEmpty()) return inferred
         val inferredByKey = inferred.associateBy { it.name.lowercase() }
         val merged = registered.map { user ->
-            val extra = inferredByKey[user.name.lowercase()]
+            val extra = (user.uid.takeIf { it.isNotBlank() }?.let { inferredByKey[it.lowercase()] })
+                ?: inferredByKey[user.account.lowercase()]
+                ?: inferredByKey[user.name.lowercase()]
             if (extra == null) user else user.copy(
                 avatarUpdatedAt = extra.avatarUpdatedAt,
                 avatarSizeBytes = extra.avatarSizeBytes,
@@ -455,7 +471,13 @@ object AdminDataParser {
                 syncMeta = extra.syncMeta,
             )
         }
-        val registeredKeys = registered.map { it.name.lowercase() }.toSet()
+        val registeredKeys = registered.flatMap {
+            listOfNotNull(
+                it.uid.takeIf { u -> u.isNotBlank() }?.lowercase(),
+                it.account.takeIf { a -> a.isNotBlank() }?.lowercase(),
+                it.name.lowercase(),
+            )
+        }.toSet()
         return merged + inferred.filter { it.name.lowercase() !in registeredKeys }
     }
 
@@ -506,10 +528,10 @@ object AdminDataParser {
      */
     fun countTodayMessages(messages: List<GuestMessage>, todayDatePrefix: String): Int {
         if (todayDatePrefix.isBlank()) return 0
-        val localDay = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        val zone = ZoneId.systemDefault()
         return messages.count { msg ->
             parseIsoInstantMillis(msg.createdAt)?.let { millis ->
-                localDay.format(Date(millis)) == todayDatePrefix
+                DAY_KEY_FMT.format(Instant.ofEpochMilli(millis).atZone(zone)) == todayDatePrefix
             } ?: false
         }
     }
@@ -522,7 +544,7 @@ object AdminDataParser {
 
     fun encodeDriveFiles(files: List<DriveFile>): String {
         val array = JSONArray()
-        files.take(300).forEach { f ->
+        files.forEach { f ->
             array.put(
                 JSONObject()
                     .put("name", f.name).put("size", f.sizeBytes)
@@ -558,7 +580,7 @@ object AdminDataParser {
 
     fun encodeAccounts(accounts: List<SiteAccount>): String {
         val array = JSONArray()
-        accounts.take(300).forEach { a ->
+        accounts.forEach { a ->
             array.put(
                 JSONObject()
                     .put("name", a.name).put("avatar_updated_at", a.avatarUpdatedAt)
@@ -568,7 +590,8 @@ object AdminDataParser {
                     .put("created_at", a.createdAt).put("last_sign_in_at", a.lastSignInAt)
                     .put("perm_drive", a.permDrive ?: JSONObject.NULL)
                     .put("perm_drive_upload", a.permDriveUpload ?: JSONObject.NULL)
-                    .put("perm_study", a.permStudy ?: JSONObject.NULL),
+                    .put("perm_study", a.permStudy ?: JSONObject.NULL)
+                    .put("uid", a.uid),
             )
         }
         return array.toString()
@@ -598,6 +621,7 @@ object AdminDataParser {
                             permDrive = o.optBoolOrNull("perm_drive"),
                             permDriveUpload = o.optBoolOrNull("perm_drive_upload"),
                             permStudy = o.optBoolOrNull("perm_study"),
+                            uid = o.optStringOrEmpty("uid", ""),
                         ),
                     )
                 }
@@ -642,11 +666,13 @@ object AdminDataParser {
     // ---- CSV 导出（带 BOM，Excel 打开中文不乱码；CRLF 换行） ----
 
     private fun csvCell(raw: String): String {
-        // 公式注入防护：以 = + - @ 开头（容忍前导空白，表格软件会先裁剪
-        // 再判公式）的字段加单引号前缀，强制按文本显示、不被当公式执行；
-        // 留言昵称/内容、账号名都是外部输入，必须防
         val first = raw.trimStart(' ', '\t', '\r', '\n').firstOrNull()
-        val safe = if (first != null && first in "=+-@") "'$raw" else raw
+        val rawFirst = raw.firstOrNull()
+        val safe = if ((first != null && first in "=+-@") || rawFirst == '\t' || rawFirst == '\r') {
+            "'$raw"
+        } else {
+            raw
+        }
         return "\"" + safe.replace("\"", "\"\"") + "\""
     }
 
@@ -725,39 +751,15 @@ object AdminDataParser {
 internal fun parseIsoInstantMillis(raw: String): Long? {
     val text = raw.trim()
     if (text.length < 16) return null
-    // 归一化：Z -> +00:00；去掉小数秒（显示只到分钟，计数只到天）
-    var normalized = text.replace(' ', 'T')
-    if (normalized.endsWith("Z", ignoreCase = true)) {
-        normalized = normalized.dropLast(1) + "+00:00"
-    }
-    normalized = normalized.replace(Regex("""\.\d+"""), "")
-    val patterns = listOf(
-        "yyyy-MM-dd'T'HH:mm:ssXXX",
-        "yyyy-MM-dd'T'HH:mmXXX",
-        "yyyy-MM-dd'T'HH:mm:ss",
-        "yyyy-MM-dd'T'HH:mm",
-    )
-    for (pattern in patterns) {
-        val parsed = runCatching {
-            val format = SimpleDateFormat(pattern, Locale.US).apply {
-                isLenient = false
-                // 无时区标记的格式按 UTC 读，避免把 UTC 时间当本地时间
-                if (!pattern.contains("X")) timeZone = TimeZone.getTimeZone("UTC")
-            }
-            format.parse(normalized)?.time
-        }.getOrNull()
-        if (parsed != null) return parsed
-    }
+    val normalized = text.replace(' ', 'T')
+    runCatching { return OffsetDateTime.parse(normalized).toInstant().toEpochMilli() }
+    runCatching { return Instant.parse(normalized).toEpochMilli() }
+    runCatching { return LocalDateTime.parse(normalized).toInstant(ZoneOffset.UTC).toEpochMilli() }
     return null
 }
 
-/**
- * 服务端 ISO 时间（UTC）换算到本地时区显示 yyyy-MM-dd HH:mm。
- * 旧实现直接截字符串，显示的是 UTC 时间，
- * 比北京时间慢 8 小时。解析不了回退截断原文，不崩、不编时间。
- */
 internal fun formatIsoTime(raw: String): String {
     val millis = parseIsoInstantMillis(raw)
         ?: return if (raw.length < 16) raw else raw.replace('T', ' ').take(16)
-    return SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA).format(Date(millis))
+    return ISO_DISPLAY_FMT.format(Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault()))
 }

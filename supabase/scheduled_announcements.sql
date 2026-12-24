@@ -51,6 +51,8 @@ begin
   return n;
 end $$;
 
+revoke execute on function public.publish_due_announcements() from public, anon, authenticated;
+
 create extension if not exists pg_cron;
 select cron.unschedule('publish-due-announcements')
   where exists (select 1 from cron.job where jobname='publish-due-announcements');

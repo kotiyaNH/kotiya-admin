@@ -144,7 +144,6 @@ class MainActivity : ComponentActivity() {
             // Ignore on OEM ROMs where edge-to-edge throws
         }
         requestHighRefreshRate()
-        applyImmersiveMode()
         // 指纹锁开启时冷启动先上 FLAG_SECURE，解锁后由 Compose 按 unlocked 清除；
         // 避免刚打开就切后台时最近任务缩略图拍到后台内容。
         if (getSharedPreferences("admin", MODE_PRIVATE)
@@ -164,7 +163,6 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         requestHighRefreshRate()
-        applyImmersiveMode()
     }
 
     override fun onPause() {
@@ -176,11 +174,6 @@ class MainActivity : ComponentActivity() {
             window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         }
         super.onPause()
-    }
-
-    override fun onWindowFocusChanged(hasFocus: Boolean) {
-        super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) applyImmersiveMode()
     }
 
     /** 申请屏幕最高刷新率（120Hz 等）：选同分辨率下刷新率最高的显示模式。 */
@@ -203,31 +196,6 @@ class MainActivity : ComponentActivity() {
             }
         } catch (_: Throwable) {
             // 个别 OEM 不支持时忽略，保持系统默认刷新率
-        }
-    }
-
-    /** 全屏沉浸：隐藏状态栏/导航栏，边缘滑动临时唤出后自动收起。 */
-    private fun applyImmersiveMode() {
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                window.setDecorFitsSystemWindows(false)
-                window.insetsController?.let { controller ->
-                    controller.hide(AndroidWindowInsets.Type.statusBars() or AndroidWindowInsets.Type.navigationBars())
-                    controller.systemBarsBehavior =
-                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                }
-            } else {
-                @Suppress("DEPRECATION")
-                window.decorView.systemUiVisibility =
-                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
-                        View.SYSTEM_UI_FLAG_FULLSCREEN or
-                        View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
-                        View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
-                        View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
-                        View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-            }
-        } catch (_: Throwable) {
-            // 沉浸失败不影响使用
         }
     }
 
@@ -342,6 +310,9 @@ fun KotiyaAdminApp(
     var batchDeleteInFlight by remember { mutableStateOf(false) }
     var singleDeleteInFlight by remember { mutableStateOf(false) }
     var reverifyInFlight by remember { mutableStateOf(false) }
+    var scheduledInFlight by remember { mutableStateOf(false) }
+    var auditInFlight by remember { mutableStateOf(false) }
+    var lastDriveLoadedAt by remember { mutableStateOf(0L) }
     // 普通账号保存验证的代次：只认最后一次保存的结果，旧验证不覆盖提示
     var siteUserVerifyGeneration by remember { mutableStateOf(0) }
     // 全部用户 = 注册名单（admin_list_users）+ 头像/同步包推断合并
@@ -351,6 +322,15 @@ fun KotiyaAdminApp(
             AdminDataParser.mergeAccountsWithSyncPacks(accounts, ankiFiles),
         )
     }
+    val avatarBytes = remember(mergedAccounts) { mergedAccounts.sumOf { it.avatarSizeBytes } }
+    val driveUsedBytes = remember(driveFiles, ankiFiles, trashFiles, assetFiles, avatarBytes) {
+        driveFiles.sumOf { it.sizeBytes } +
+            ankiFiles.sumOf { it.sizeBytes } +
+            trashFiles.sumOf { it.sizeBytes } +
+            assetFiles.sumOf { it.sizeBytes } +
+            avatarBytes
+    }
+    val unprotectedDriveFiles = remember(driveFiles) { driveFiles.filterNot { it.isProtected } }
 
     fun selectTab(target: AdminTab) {
         if (target == activeTab) return
@@ -423,8 +403,8 @@ fun KotiyaAdminApp(
     var busyDrive by remember { mutableStateOf(false) }
     var biometricEnabled by remember { mutableStateOf(prefs.biometricLockEnabled) }
     var notifyEnabled by remember { mutableStateOf(prefs.notifyNewMessages) }
-    // 指纹锁：开启时冷启动先锁，退到后台再回来也要重新验证
-    var unlocked by remember { mutableStateOf(!prefs.biometricLockEnabled) }
+    // 指纹锁：仅在已登录且开启时冷启动先锁，未登录直接进登录页
+    var unlocked by remember { mutableStateOf(prefs.token == null || !prefs.biometricLockEnabled) }
     var isForeground by remember { mutableStateOf(true) }
     // 回前台计数：触发 SideEffect 重跑，清除 onPause 上过的 FLAG_SECURE（已解锁时）
     var resumeTick by remember { mutableStateOf(0) }
@@ -517,6 +497,9 @@ fun KotiyaAdminApp(
         batchDeleteInFlight = false
         singleDeleteInFlight = false
         reverifyInFlight = false
+        scheduledInFlight = false
+        auditInFlight = false
+        lastDriveLoadedAt = 0L
         siteUserVerifyGeneration++
         token = null
         showWebPreview = false
@@ -688,78 +671,37 @@ fun KotiyaAdminApp(
         loadingDrive = true
         sessionScope.launch {
             try {
-                // 先全部拉完再统一回填：任一失败保留旧数据并记 driveError，
-                // 不再半新半旧、也不把失败分区伪装成空。期间有写操作
-                // 成功（代次变化）则整批丢弃重拉，不覆盖写结果。
-                var firstError: String? = null
-                var newDrive: List<DriveFile>? = null
-                var newAnki: List<DriveFile>? = null
-                var newAccounts: List<SiteAccount>? = null
-                var newTrash: List<DriveFile>? = null
-                var newAssets: List<DriveFile>? = null
-                when (val res = client.listDriveFiles()) {
-                    is ApiResult.Success -> newDrive = res.data
-                    ApiResult.Unauthorized -> {
-                        handleUnauthorized()
-                        return@launch
+                when (val res = client.loadDriveSnapshot()) {
+                    is ApiResult.Success -> {
+                        if (versionAtStart != driveVersion) {
+                            sessionScope.launch {
+                                delay(60)
+                                loadDrive()
+                            }
+                            return@launch
+                        }
+                        val snap = res.data
+                        driveFiles = snap.driveFiles
+                        ankiFiles = snap.ankiFiles
+                        trashFiles = snap.trashFiles
+                        assetFiles = snap.assetFiles
+                        accounts = snap.accounts
+                        driveError = null
+                        lastDriveLoadedAt = System.currentTimeMillis()
+                        withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            prefs.cachedDriveJson = AdminDataParser.encodeDriveFiles(snap.driveFiles)
+                            prefs.cachedAnkiJson = AdminDataParser.encodeDriveFiles(snap.ankiFiles)
+                            prefs.cachedTrashJson = AdminDataParser.encodeDriveFiles(snap.trashFiles)
+                            prefs.cachedAssetsJson = AdminDataParser.encodeDriveFiles(snap.assetFiles)
+                            prefs.cachedAccountsJson = AdminDataParser.encodeAccounts(snap.accounts)
+                        }
                     }
-                    is ApiResult.Error -> if (firstError == null) firstError = res.message
-                }
-                when (val res = client.listAnkiFiles()) {
-                    is ApiResult.Success -> newAnki = res.data
-                    ApiResult.Unauthorized -> {
-                        handleUnauthorized()
-                        return@launch
+                    ApiResult.Unauthorized -> handleUnauthorized()
+                    is ApiResult.Error -> {
+                        driveError = res.message
+                        snackbarMessage = res.message
                     }
-                    is ApiResult.Error -> if (firstError == null) firstError = res.message
                 }
-                when (val res = client.listAccounts()) {
-                    is ApiResult.Success -> newAccounts = res.data
-                    ApiResult.Unauthorized -> {
-                        handleUnauthorized()
-                        return@launch
-                    }
-                    is ApiResult.Error -> if (firstError == null) firstError = res.message
-                }
-                when (val res = client.listTrashFiles()) {
-                    is ApiResult.Success -> newTrash = res.data
-                    ApiResult.Unauthorized -> {
-                        handleUnauthorized()
-                        return@launch
-                    }
-                    is ApiResult.Error -> if (firstError == null) firstError = res.message
-                }
-                when (val res = client.listAssetFiles()) {
-                    is ApiResult.Success -> newAssets = res.data
-                    ApiResult.Unauthorized -> {
-                        handleUnauthorized()
-                        return@launch
-                    }
-                    is ApiResult.Error -> if (firstError == null) firstError = res.message
-                }
-                if (versionAtStart != driveVersion) {
-                    sessionScope.launch {
-                        delay(60)
-                        loadDrive()
-                    }
-                    return@launch
-                }
-                // 任一分区失败整批不回填，避免半新半旧却宣称是旧数据
-                if (firstError == null) {
-                    if (newDrive != null) driveFiles = newDrive
-                    if (newAnki != null) ankiFiles = newAnki
-                    if (newAccounts != null) accounts = newAccounts
-                    if (newTrash != null) trashFiles = newTrash
-                    if (newAssets != null) assetFiles = newAssets
-                    // 落盘缓存：下次进页先显示这份、后台再刷新，秒开不等网络
-                    prefs.cachedDriveJson = AdminDataParser.encodeDriveFiles(driveFiles)
-                    prefs.cachedAnkiJson = AdminDataParser.encodeDriveFiles(ankiFiles)
-                    prefs.cachedTrashJson = AdminDataParser.encodeDriveFiles(trashFiles)
-                    prefs.cachedAssetsJson = AdminDataParser.encodeDriveFiles(assetFiles)
-                    prefs.cachedAccountsJson = AdminDataParser.encodeAccounts(accounts)
-                }
-                driveError = firstError
-                if (firstError != null) snackbarMessage = firstError
             } finally {
                 loadingDrive = false
             }
@@ -854,12 +796,17 @@ fun KotiyaAdminApp(
     }
 
     fun loadServerAudit() {
-        if (token == null || !unlocked) return
+        if (token == null || !unlocked || auditInFlight) return
+        auditInFlight = true
         sessionScope.launch {
-            when (val res = client.fetchServerAudit()) {
-                is ApiResult.Success -> { serverAudit = res.data; serverAuditError = null }
-                ApiResult.Unauthorized -> handleUnauthorized()
-                is ApiResult.Error -> serverAuditError = res.message
+            try {
+                when (val res = client.fetchServerAudit()) {
+                    is ApiResult.Success -> { serverAudit = res.data; serverAuditError = null }
+                    ApiResult.Unauthorized -> handleUnauthorized()
+                    is ApiResult.Error -> serverAuditError = res.message
+                }
+            } finally {
+                auditInFlight = false
             }
         }
     }
@@ -1093,31 +1040,35 @@ fun KotiyaAdminApp(
         }
     }
 
-    /** 拉服务端定时列表；旧本地定时（废弃机制）首次迁移上表后清除，避免双发。 */
+    /** 拉服务端定时列表；旧本地定时首次迁移后清除。 */
     fun loadScheduledAnnouncements() {
-        if (token == null || !unlocked) return
+        if (token == null || !unlocked || scheduledInFlight) return
+        scheduledInFlight = true
         sessionScope.launch {
-            val legacyAt = prefs.scheduledAnnouncementAt
-            if (legacyAt > 0L) {
-                when (client.createScheduledAnnouncement(prefs.scheduledAnnouncementText, legacyAt)) {
-                    is ApiResult.Success -> {
-                        prefs.clearScheduledAnnouncement()
-                        recordLog("定时公告", "旧本地定时已迁移到服务端")
+            try {
+                val legacyAt = prefs.scheduledAnnouncementAt
+                if (legacyAt > 0L) {
+                    when (client.createScheduledAnnouncement(prefs.scheduledAnnouncementText, legacyAt)) {
+                        is ApiResult.Success -> {
+                            prefs.clearScheduledAnnouncement()
+                            recordLog("定时公告", "旧定时已迁移")
+                        }
+                        ApiResult.Unauthorized -> { handleUnauthorized(); return@launch }
+                        is ApiResult.Error -> Unit
                     }
-                    ApiResult.Unauthorized -> { handleUnauthorized(); return@launch }
-                    is ApiResult.Error -> Unit // 迁移失败保留本地，下次刷新重试，不双发（本地执行器已删）
                 }
-            }
-            when (val res = client.listScheduledAnnouncements()) {
-                is ApiResult.Success -> scheduledList = res.data
-                ApiResult.Unauthorized -> handleUnauthorized()
-                is ApiResult.Error -> snackbarMessage = res.message
+                when (val res = client.listScheduledAnnouncements()) {
+                    is ApiResult.Success -> scheduledList = res.data
+                    ApiResult.Unauthorized -> handleUnauthorized()
+                    is ApiResult.Error -> snackbarMessage = res.message
+                }
+            } finally {
+                scheduledInFlight = false
             }
         }
     }
 
     fun refreshAll() {
-        // 锁定时不联网：解锁后 LaunchedEffect(token, unlocked) 会补一次刷新
         if (token == null || !unlocked) return
         syncNotifyPermissionState()
         loadMessages()
@@ -1132,17 +1083,28 @@ fun KotiyaAdminApp(
 
     fun scheduleAnnouncement(draft: String, atMillis: Long) {
         if (atMillis <= System.currentTimeMillis()) {
-            snackbarMessage = "定时时间已经过了，重新选一个"
+            snackbarMessage = "请选择未来的时间"
             return
         }
         val clean = AdminDataParser.sanitizeAnnouncement(draft)
+        val previous = scheduledList.firstOrNull()
         sessionScope.launch {
-            // 界面单条语义：更新定时 = 取消旧 pending 再建新，服务端仍支持多条（网页/iOS 可建多条）
-            scheduledList.firstOrNull()?.let { client.cancelScheduledAnnouncement(it.id) }
+            // 先创建新定时再取消旧定时，避免创建失败导致旧定时丢失
             when (val res = client.createScheduledAnnouncement(clean, atMillis)) {
                 is ApiResult.Success -> {
+                    val cancelFailed = if (previous != null) {
+                        when (client.cancelScheduledAnnouncement(previous.id)) {
+                            is ApiResult.Success -> false
+                            ApiResult.Unauthorized -> { handleUnauthorized(); return@launch }
+                            is ApiResult.Error -> true
+                        }
+                    } else false
                     val whenText = SimpleDateFormat("MM-dd HH:mm", Locale.CHINA).format(Date(atMillis))
-                    snackbarMessage = "已设定 $whenText 发布（服务端定时，App 关闭也发）"
+                    snackbarMessage = if (cancelFailed) {
+                        "已设定 $whenText（旧定时未能取消，请检查）"
+                    } else {
+                        "已设定 $whenText"
+                    }
                     recordLog("定时公告", "设定 $whenText " + if (clean.isEmpty()) "撤下公告" else "发布「$clean」")
                     loadScheduledAnnouncements()
                 }
@@ -1157,7 +1119,7 @@ fun KotiyaAdminApp(
         sessionScope.launch {
             when (val res = client.cancelScheduledAnnouncement(target.id)) {
                 is ApiResult.Success -> {
-                    snackbarMessage = "定时公告已取消"
+                    snackbarMessage = "已取消定时"
                     recordLog("定时公告", "取消定时")
                     loadScheduledAnnouncements()
                 }
@@ -1167,11 +1129,8 @@ fun KotiyaAdminApp(
         }
     }
 
-    // 登录后先锁则不联网，解锁（unlocked 变 true）时再补刷新
     LaunchedEffect(token, unlocked) {
         if (token != null && unlocked) {
-            // 核验只过期做：token 未过期不探活、直接用缓存秒开后台刷新；
-            // 过期才续期+探活，失效走重新登录。
             if (client.verifyAdminIfExpired()) {
                 refreshAll()
             } else {
@@ -1181,7 +1140,9 @@ fun KotiyaAdminApp(
     }
 
     LaunchedEffect(activeTab, token, unlocked) {
-        if (token != null && unlocked && activeTab == AdminTab.DRIVE) {
+        if (token != null && unlocked && activeTab == AdminTab.DRIVE &&
+            System.currentTimeMillis() - lastDriveLoadedAt > 30_000L
+        ) {
             loadDrive()
         }
     }
@@ -1502,20 +1463,20 @@ fun KotiyaAdminApp(
                         StaggerEntrance(1) {
                         Text(
                             text = if (token == null) {
-                                "kotiya.kz.ci · 管理员登录"
+                                "kotiya.kz.ci"
                             } else {
                                 when (activeTab) {
-                                    AdminTab.MESSAGES -> "留言 · 看看大家说了什么"
-                                    AdminTab.ANNOUNCEMENT -> "公告 · 首页横幅"
-                                    AdminTab.DRIVE -> "网盘 · 文件 · 权限在全部用户"
-                                    AdminTab.SETTINGS -> "设置 · 全部用户与权限"
-                                } + " · v${BuildConfig.VERSION_NAME}"
+                                    AdminTab.MESSAGES -> "留言"
+                                    AdminTab.ANNOUNCEMENT -> "公告"
+                                    AdminTab.DRIVE -> "网盘"
+                                    AdminTab.SETTINGS -> "设置"
+                                }
                             },
-                            fontSize = 12.sp,
+                            fontSize = 13.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(
                                 start = if (tier == WindowTier.EXPANDED) 24.dp else 20.dp,
-                                bottom = 14.dp,
+                                bottom = 12.dp,
                             ),
                         )
                         }
@@ -1677,7 +1638,7 @@ fun KotiyaAdminApp(
                                     ankiFiles = ankiFiles,
                                     trashFiles = trashFiles,
                                     assetFiles = assetFiles,
-                                    avatarBytes = mergedAccounts.sumOf { it.avatarSizeBytes },
+                                    avatarBytes = avatarBytes,
                                     loadError = driveError,
                                     onResolveFileUrl = { file -> client.driveFileReadUrl(file) },
                                     onDeleteTrashFile = { file -> deleteTrashBatch(listOf(file)) },
@@ -1737,11 +1698,7 @@ fun KotiyaAdminApp(
                                     messageCount = messages.size,
                                     sitePageVersion = sitePageVersion,
                                     messageTotal = messageTotal,
-                                    driveUsedBytes = driveFiles.sumOf { it.sizeBytes } +
-                                        ankiFiles.sumOf { it.sizeBytes } +
-                                        trashFiles.sumOf { it.sizeBytes } +
-                                        assetFiles.sumOf { it.sizeBytes } +
-                                        mergedAccounts.sumOf { it.avatarSizeBytes },
+                                    driveUsedBytes = driveUsedBytes,
                                     accounts = mergedAccounts,
                                     usersLoading = usersLoading,
                                     usersError = usersError,
@@ -1869,7 +1826,7 @@ fun KotiyaAdminApp(
                                             }
                                         }
                                     },
-                                    driveFiles = driveFiles.filterNot { it.isProtected },
+                                    driveFiles = unprotectedDriveFiles,
                                     hasAnnouncement = if (announcementKnown) announcement.isNotBlank() else null,
                                     announcementError = announcementError,
                                     siteStatusError = siteStatusError,

@@ -229,18 +229,32 @@ fun AnimatedAlertDialog(
     onDismiss: () -> Unit,
 ) {
     var closing by remember { mutableStateOf(false) }
+    var pendingAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     val scope = rememberCoroutineScope()
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose {
+            // 若在 170ms 收起动画期间被旋转/切页卸载，仍立即执行已确认的操作，不静默吞掉
+            val pending = pendingAction
+            pendingAction = null
+            pending?.invoke()
+        }
+    }
     fun close(action: () -> Unit) {
         if (closing) return
         closing = true
+        pendingAction = action
         scope.launch {
             delay(170)
-            action()
+            val pending = pendingAction
+            pendingAction = null
+            pending?.invoke()
         }
     }
     Dialog(onDismissRequest = { close(onDismiss) }) {
         val dialogState = remember { MutableTransitionState(false) }
-        dialogState.targetState = !closing
+        LaunchedEffect(closing) {
+            dialogState.targetState = !closing
+        }
         AnimatedVisibility(
             visibleState = dialogState,
             enter = fadeIn(tween(180)) +

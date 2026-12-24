@@ -212,7 +212,8 @@ fun WebPreviewDialog(
     /** 本站判定必须带 https：只查 host 会把 http 降级页也当本站注入 token。 */
     fun isSiteUrl(url: String?): Boolean {
         val uri = url?.let { runCatching { Uri.parse(it) }.getOrNull() } ?: return false
-        return uri.scheme.equals("https", ignoreCase = true) && uri.host == PREVIEW_HOST
+        val portOk = uri.port == -1 || uri.port == 443
+        return uri.scheme.equals("https", ignoreCase = true) && uri.host == PREVIEW_HOST && portOk
     }
 
     /** 注入前最后一道复查：未关窗、代次未变且当前页面仍是本站 https。 */
@@ -603,7 +604,9 @@ fun WebPreviewDialog(
                                         request: WebResourceRequest,
                                         error: WebResourceError,
                                     ) {
-                                        if (request.isForMainFrame) {
+                                        if (request.isForMainFrame &&
+                                            error.errorCode != WebViewClient.ERROR_ABORTED
+                                        ) {
                                             loadError = "网页加载失败，检查网络后重试"
                                         }
                                     }
@@ -613,8 +616,6 @@ fun WebPreviewDialog(
                                         request: WebResourceRequest,
                                         errorResponse: WebResourceResponse,
                                     ) {
-                                        // 404/500 时服务端错误页不算加载成功，
-                                        // 给出可重试提示而不是一片错误页
                                         if (request.isForMainFrame &&
                                             errorResponse.statusCode >= 400
                                         ) {
@@ -628,41 +629,36 @@ fun WebPreviewDialog(
                                         handler: SslErrorHandler,
                                         error: SslError,
                                     ) {
-                                        // 证书异常绝不放行（token 在此页面注入）
                                         handler.cancel()
                                         loadError = "证书校验失败，已停止加载"
                                     }
                                 }
                                 webChromeClient = object : WebChromeClient() {
                                     override fun onProgressChanged(view: WebView, newProgress: Int) {
-                                        // 不在此清 loadError：HTTP 错误页进度也会到 100，
-                                        // 清提示统一在 onPageStarted（新导航开始）
                                         progress = newProgress
                                     }
 
                                     override fun onConsoleMessage(
                                         consoleMessage: ConsoleMessage,
                                     ): Boolean {
-                                        // 网页日志透传：下载失败原因（配额/404/IndexedDB）
-                                        // 只在页面 console 里，不接就完全看不见。
                                         val text = consoleMessage.message().orEmpty()
-                                        val where = "${consoleMessage.sourceId()}" +
-                                            ":${consoleMessage.lineNumber()}"
-                                        when (consoleMessage.messageLevel()) {
-                                            ConsoleMessage.MessageLevel.ERROR ->
-                                                Log.e("KotiyaWebPreview", "$where $text")
-                                            ConsoleMessage.MessageLevel.WARNING ->
-                                                Log.w("KotiyaWebPreview", "$where $text")
-                                            else ->
-                                                Log.d("KotiyaWebPreview", "$where $text")
+                                        if (ci.kz.kotiya.admin.BuildConfig.DEBUG) {
+                                            val where = "${consoleMessage.sourceId()}" +
+                                                ":${consoleMessage.lineNumber()}"
+                                            when (consoleMessage.messageLevel()) {
+                                                ConsoleMessage.MessageLevel.ERROR ->
+                                                    Log.e("KotiyaWebPreview", "$where $text")
+                                                ConsoleMessage.MessageLevel.WARNING ->
+                                                    Log.w("KotiyaWebPreview", "$where $text")
+                                                else ->
+                                                    Log.d("KotiyaWebPreview", "$where $text")
+                                            }
                                         }
-                                        // 浮窗只提示错误/警告与学习模块日志，普通日志只进
-                                        // logcat，避免提示条被刷屏盖住操作反馈
-                                        if (consoleMessage.messageLevel() ==
-                                            ConsoleMessage.MessageLevel.ERROR ||
-                                            consoleMessage.messageLevel() ==
-                                            ConsoleMessage.MessageLevel.WARNING ||
-                                            text.contains("[study-module]")
+                                        if (blockedNotice == null && (
+                                                consoleMessage.messageLevel() ==
+                                                    ConsoleMessage.MessageLevel.ERROR ||
+                                                    text.contains("[study-module]")
+                                                )
                                         ) {
                                             blockedNotice = text.take(120)
                                         }
@@ -737,14 +733,31 @@ fun WebPreviewDialog(
                                             as? WebView.WebViewTransport ?: return false
                                         val childDestroyed = AtomicBoolean(false)
                                         val child = WebView(view.context)
+                                        val childHandler = Handler(Looper.getMainLooper())
+                                        lateinit var timeoutDestroy: Runnable
                                         fun destroyChild() {
+                                            childHandler.removeCallbacks(timeoutDestroy)
                                             if (childDestroyed.compareAndSet(false, true)) {
                                                 runCatching { child.stopLoading() }
                                                 runCatching { child.destroy() }
                                             }
                                         }
+                                        timeoutDestroy = Runnable { destroyChild() }
                                         child.settings.javaScriptEnabled = true
+                                        child.settings.allowFileAccess = false
+                                        child.settings.allowContentAccess = false
+                                        child.settings.mixedContentMode =
+                                            WebSettings.MIXED_CONTENT_NEVER_ALLOW
                                         child.webViewClient = object : WebViewClient() {
+                                            override fun onReceivedSslError(
+                                                childView: WebView,
+                                                handler: SslErrorHandler,
+                                                error: SslError,
+                                            ) {
+                                                handler.cancel()
+                                                childHandler.post { destroyChild() }
+                                            }
+
                                             override fun shouldOverrideUrlLoading(
                                                 childView: WebView,
                                                 request: WebResourceRequest,
@@ -756,21 +769,14 @@ fun WebPreviewDialog(
                                                     ) {
                                                         view.loadUrl(target)
                                                     } else if (!previewClosed.get()) {
-                                                        blockedNotice =
-                                                            "已拦截站外链接，预览窗只打开本站"
+                                                        blockedNotice = "已拦截站外链接"
                                                     }
-                                                    // 截获后子窗口使命结束，延一帧销毁
-                                                    // 避免在导航回调里直接 destroy
-                                                    Handler(Looper.getMainLooper())
-                                                        .post { destroyChild() }
+                                                    childHandler.post { destroyChild() }
                                                 }
                                                 return true
                                             }
                                         }
-                                        // window.open() 后靠脚本写内容、迟迟不导航的子窗口
-                                        // 兜底销毁，不长期占着一个隐藏 WebView
-                                        Handler(Looper.getMainLooper())
-                                            .postDelayed({ destroyChild() }, 5000)
+                                        childHandler.postDelayed(timeoutDestroy, 5000)
                                         transport.webView = child
                                         resultMsg.sendToTarget()
                                         return true
@@ -827,14 +833,16 @@ fun WebPreviewDialog(
                             // 先清本站 localStorage 里的 token 再销毁：
                             // 等 JS 回调或 300ms 超时，二者先到为准，只销毁一次
                             var destroyed = false
+                            val releaseHandler = Handler(Looper.getMainLooper())
+                            lateinit var fallbackDestroy: Runnable
                             fun destroyOnce() {
+                                releaseHandler.removeCallbacks(fallbackDestroy)
                                 if (!destroyed) {
                                     destroyed = true
                                     runCatching { view.destroy() }
                                 }
                             }
-                            // 只 JS 清两个 token（不清 IndexedDB/Cache），回调/超时后销毁
-                            clearInjectedTokens(view)
+                            fallbackDestroy = Runnable { destroyOnce() }
                             if (isSiteUrl(view.url)) {
                                 runCatching {
                                     view.evaluateJavascript(
@@ -843,10 +851,7 @@ fun WebPreviewDialog(
                                             "localStorage.removeItem('kotiya-user')}}catch(e){}",
                                     ) { destroyOnce() }
                                 }
-                                // 不用 view.postDelayed：onRelease 时 view 已 detach，
-                                // 其 RunQueue 里的任务可能永不执行，WebView 不销毁泄漏
-                                Handler(Looper.getMainLooper())
-                                    .postDelayed({ destroyOnce() }, 300)
+                                releaseHandler.postDelayed(fallbackDestroy, 300)
                             } else {
                                 destroyOnce()
                             }
@@ -857,14 +862,17 @@ fun WebPreviewDialog(
                         Column(
                             modifier = Modifier
                                 .align(Alignment.Center)
+                                .fillMaxSize()
+                                .background(MaterialTheme.colorScheme.surface)
                                 .padding(24.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = androidx.compose.foundation.layout.Arrangement.Center,
                         ) {
                             Text(message, fontSize = 14.sp)
                             BounceTextButton(onClick = {
                                 loadError = null
                                 webViewRef?.reload()
-                            }) { Text("重新加载") }
+                            }) { Text("重试") }
                         }
                     }
                 }

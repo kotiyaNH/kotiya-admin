@@ -54,24 +54,24 @@ fun WorldDotMapBackdrop(
             val waitMs = 30 * 60 * 1000L - (System.currentTimeMillis() - lastFetchAt)
             if (lastFetchAt > 0L && waitMs > 0L) delay(waitMs)
             if (!resumed) break
-            fetchCityTemperatures()?.let {
-                cityTemps = it
+            val fetched = fetchCityTemperatures()
+            if (fetched != null) {
+                cityTemps = fetched
                 lastFetchAt = System.currentTimeMillis()
+                delay(30 * 60 * 1000L)
+            } else {
+                delay(2 * 60 * 1000L)
             }
-            delay(30 * 60 * 1000L)
         }
     }
 
-    // 点颜色在后台线程预计算（最近城市索引已缓存，见 DOT_GEOMETRY），不占
-    // 主线程；气温刷新时旧点先保留、新点算好整图替换不闪烁。
-    var dots by remember { mutableStateOf(buildTemperatureDots(null)) }
+    // 点颜色与几何在后台线程计算，不阻塞首帧；气温刷新时旧点先保留、新点算好整图替换不闪烁。
+    var dots by remember { mutableStateOf<List<TemperatureDot>>(emptyList()) }
     LaunchedEffect(cityTemps) {
         dots = withContext(Dispatchers.Default) { buildTemperatureDots(cityTemps) }
     }
 
-    // 点阵位图缓存（v2.8.12 性能）：旧版每次背景重绘都逐个画约 1800 个圆，
-    // 光晕每跳一帧就陪跑一遍。现在点阵只在尺寸/深浅/气温变化时录成一张
-    // 半分辨率位图（点本就柔和，放大看不出），重绘只贴一张图。
+    // 点阵位图缓存：只在尺寸/深浅/气温变化时录成半分辨率位图。
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
     val density = LocalDensity.current
     val dotBitmap = remember(canvasSize, darkTheme, dots) {
@@ -90,7 +90,7 @@ fun WorldDotMapBackdrop(
             drawImage(
                 image = bitmap,
                 dstOffset = IntOffset.Zero,
-                dstSize = IntSize(size.width.toInt(), size.height.toInt()),
+                dstSize = IntSize(kotlin.math.round(size.width).toInt(), kotlin.math.round(size.height).toInt()),
             )
         }
     }

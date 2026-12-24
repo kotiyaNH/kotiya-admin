@@ -118,8 +118,8 @@ fun KoiAmbientBackdrop(
     val resumed = rememberIsResumed()
     LaunchedEffect(resumed) {
         while (resumed) {
-            delay(500L)
-            rot = (rot + 4f) % 360f
+            delay(1500L)
+            rot = (rot + 6f) % 360f
         }
     }
     Canvas(modifier = modifier.fillMaxSize()) {
@@ -319,7 +319,7 @@ fun LiquidBottomNavDock(
                     ) {
                         Icon(
                             imageVector = icon,
-                            contentDescription = label,
+                            contentDescription = null,
                             tint = tint,
                             modifier = Modifier
                                 .size(20.dp)
@@ -449,7 +449,7 @@ fun LiquidTabletRightDock(
                     ) {
                         Icon(
                             imageVector = icon,
-                            contentDescription = label,
+                            contentDescription = null,
                             tint = tint,
                             modifier = Modifier
                                 .size(21.dp)
@@ -491,7 +491,7 @@ fun LiquidTabletRightDock(
             } else {
                 Icon(
                     imageVector = Icons.Outlined.Refresh,
-                    contentDescription = "同步全部数据",
+                    contentDescription = "刷新数据",
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(20.dp),
                 )

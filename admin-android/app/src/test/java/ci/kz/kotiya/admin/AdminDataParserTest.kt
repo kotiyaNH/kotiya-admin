@@ -60,4 +60,20 @@ class AdminDataParserTest {
         assertEquals(2, AdminDataParser.countTodayMessages(msgs, "2026-12-18"))
         assertEquals(0, AdminDataParser.countTodayMessages(msgs, ""))
     }
+
+    @Test
+    fun parseMessages_handlesPlusZeroOffsetTimestamp() {
+        val raw = """[{"id": 99, "name": "测试", "text": "offset", "created_at": "2026-12-23T08:15:30.456+00:00"}]"""
+        val list = AdminDataParser.parseMessages(raw)
+        assertEquals(1, list.size)
+        assertEquals("2026-12-23 08:15", list[0].formattedTime)
+    }
+
+    @Test
+    fun parseRegisteredUsers_extractsUid() {
+        val raw = """[{"id":"abc-123","display_name":"小谷","account":"kotiya","is_admin":true}]"""
+        val users = AdminDataParser.parseRegisteredUsers(raw)
+        assertEquals(1, users.size)
+        assertEquals("abc-123", users[0].uid)
+    }
 }
