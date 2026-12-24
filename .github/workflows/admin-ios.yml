@@ -13,17 +13,22 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: groundbox-macos-6vcpu
     steps:
       - uses: actions/checkout@v4
       - name: Select Xcode 26
         run: |
           ls /Applications | grep Xcode || true
           X=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort | tail -1)
+          if [ -z "$X" ]; then X=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1); fi
           if [ -n "$X" ]; then sudo xcode-select -s "$X"; fi
           xcodebuild -version; xcrun --sdk iphoneos --show-sdk-version
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
       - name: Generate icon and project
         run: |
           python3 admin-ios/scripts/make_icon.py admin-ios/KotiyaAdmin/Assets.xcassets/AppIcon.appiconset/AppIcon.png
